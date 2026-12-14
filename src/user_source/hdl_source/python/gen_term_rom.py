@@ -29,7 +29,7 @@ COLS, ROWS = 128, 37
 NCELL = COLS * ROWS                 # 4736
 LOG_TOP, LOG_N = 12, 15             # 日志环: 第 12~26 行
 CMD_ROW, CMD_C0, CMD_MAX = 29, 18, 126
-PROG_DEPTH = 2048
+PROG_DEPTH = 3072                   # 3 块 BRAM9K, 地址 12 位
 
 # ---------------- 调色板 ----------------
 PAL = [0x4A5868,   # 0 暗灰 (空格 / 无)
@@ -44,7 +44,9 @@ BG_MAIN, BG_TITLE, BG_SBAR, CURSOR = 0x0B1622, 0x0D47A1, 0x1C2833, 0xE6EDF3
 C_DIM, C_WHITE, C_CYAN, C_GREEN, C_YELLOW, C_RED, C_GREY, C_BLUE = range(8)
 
 # ---------------- 数据源 (与 term_top.v src_val 一致) ----------------
-SRC = ['ST', 'CNT', 'WAV', 'TXT', 'FNT', 'ALM', 'SW1', 'SW2', 'SW3', 'SW4', 'CUR', 'FSM',
+#   SLP  = 休眠中 ? 11 : 休眠档位 0~10      SUBF = {字库, 字幕}      (4 未用)
+#   RATE = 无 WAV ? 0 : 采样率码 (非标准采样率为 8)
+SRC = ['ST', 'CNT', 'SLP', 'SUBF', 'NONE4', 'ALM', 'SW1', 'SW2', 'SW3', 'SW4', 'CUR', 'FSM',
        'PROG16', 'PCT', 'EFF', 'AUTO', 'WAVE', 'MENU', 'AMODE', 'PMODE',
        'BRI', 'CON', 'TEMP', 'GAM', 'VOL', 'VU', 'RATE', 'CMDSEL', 'LOGN', 'ESUF', 'EMSG', 'EARG']
 S = {n: i for i, n in enumerate(SRC)}
@@ -167,20 +169,23 @@ END, HALT, TIME, PAD, SETPOS, SETPOS_LOG, SETCOL = 0x1E0, 0x1E1, 0x1E2, 0x1E3, 0
 # 枚举表: 每表各项补齐到同一显示宽度 (短的覆盖长的)
 ENUMS = {
     'ST':    ['{4}初始化中', '{4}扫描目录中', '{3}就绪', '{5}未插卡', '{5}文件系统错误', '{4}无图片'],
-    'YN':    ['{0}无', '{3}有'],
-    'TXT':   ['{0}无', '{3}SUB.TXT'],
-    'FNT':   ['{0}无', '{3}SUB.FNT'],
-    'ALM':   ['{0}未布防', '{3}已布防 (待命)', '{5}报警中 !!', '{4}MQ-2 未就绪'],
+    'ALM':   ['{0}未布防', '{3}已布防 (待命)', '{5}报警中 !!', '{3}已布防 (待命)'],   # 3 = MQ-2 预热中: 不提示, 与已布防相同
     'FSM':   ['{3}1 空闲', '{4}2 搜索BMP', '{4}3 写入SDRAM', '{7}4 OSD叠加', '{5}E 错误'],
     'EFF':   ['{1}淡入淡出', '{1}横向擦除', '{1}纵向擦除', '{1}圆形展开', '{1}百叶窗',
               '{1}马赛克', '{1}随机溶解', '{1}黑场过渡', '{7}自动轮换'],      # eff_sel 0~8
     'ONOFF': ['{0}关', '{3}开'],
+    'SUBF':  ['{0}无', '{3}SUB.TXT', '{3}SUB.FNT', '{3}SUB.TXT/FNT'],
+    'YNR':   ['{0}无'] + ['{3}有'] * 8,
+    'SLPM':  ['{0}关', '{1}1 min', '{1}2 min', '{1}3 min', '{1}5 min', '{1}10 min', '{1}15 min', '{1}20 min',
+              '{1}30 min', '{1}45 min', '{1}60 min', '{4}SLEEP'],
     'AMODE': ['{1}WAV 音乐', '{1}音阶测试', '{0}--', '{5}警笛'],
     'PMODE': ['{1}正常', '{4}日间', '{7}夜间', '{3}护眼'],
-    'RATE':  ['{0}--', '{1}8kHz', '{1}11kHz', '{1}16kHz', '{1}22kHz', '{1}32kHz', '{1}44kHz', '{1}48kHz'],
+    'RATE':  ['{0}--', '{1}8kHz', '{1}11kHz', '{1}16kHz', '{1}22kHz', '{1}32kHz', '{1}44kHz', '{1}48kHz', '{1}----'],
 }
-# 命令名 (term_top.v 命令号 1~9; 带参数的命令末尾有空格), 命令行与 CMD 日志共用, 不补齐
-CMDS = ['', '{1}show ', '{1}next', '{1}prev', '{1}mode ', '{1}bright ', '{1}vol ', '{1}eff ', '{1}auto ', '{1}alarm']
+# 命令名 (term_top.v 命令号 1~10; 带参数的命令末尾有空格), 命令行与 CMD 日志共用, 不补齐
+CMDS = ['', '{1}show ', '{1}next', '{1}prev', '{1}mode ', '{1}bright ', '{1}vol ', '{1}eff ', '{1}auto ', '{1}alarm',
+        '{1}sleep ']
+NCMD = len(CMDS) - 1
 
 # 日志事件 (与 term_top.v 事件编号一致): (名称, 消息列表, 后缀枚举表)
 #   消息列表多于 1 条时按事件值选择; 后缀表非空时消息后再接 枚举表[值] (与状态面板同一字符串)
@@ -204,6 +209,13 @@ EVENTS = [
     ('CMD',   ['{6}CMD   {7}执行 '], 'CMDS'),
     ('CMDERR', ['{4}WARN  {4}未选命令, 请按 A/B', '{4}WARN  {4}参数错误', '{4}WARN  {4}报警未布防 (SW1=0)',
                 '{5}WARN  {5}报警中, 命令无效', '{4}WARN  {4}TF 卡未就绪'], None),
+    # 主屏休眠: 值 = {原因 (0 无操作 1 终端), 休眠中}
+    ('SLEEP', ['{6}INFO  {1}画面恢复显示 (WAKE)', '{6}INFO  {1}画面自动黑场 (SLEEP)',
+               '{6}INFO  {1}画面恢复显示 (WAKE)', '{6}INFO  {1}画面黑场 (SLEEP, 终端)'], None),
+    # 掉电记忆: 0 开机已恢复 1 卡上没有 2 已写入 3 写入失败
+    ('SET',   ['{3}INFO  {1}SETTINGS.BIN 已恢复', '{4}WARN  {4}未找到 SETTINGS.BIN',
+               '{6}INFO  {1}SETTINGS.BIN 已写入', '{5}ERROR {5}SETTINGS.BIN 写入错误'], None),
+    ('WDT',   ['{5}ERROR {5}WDT 加载 TIMEOUT 已恢复'], None),
 ]
 EV = {e[0]: i for i, e in enumerate(EVENTS)}
 
@@ -312,18 +324,18 @@ A, B, C = 0, 43, 86
 box(2, A, 10, A + 41, '存储与系统')
 box(2, B, 10, B + 41, '播放状态')
 box(2, C, 10, C + 41, '画面与音频')
-LA = [(3, 'TF 卡'), (4, '图片数量'), (5, 'WAV 音频'), (6, '字幕文件'), (7, '字库文件'),
+LA = [(3, 'TF 卡'), (4, '图片数量'), (5, 'WAV 音频'), (6, '字幕文件'), (7, '休眠'),
       (8, '报警状态'), (9, '拨码开关')]
 for r, s in LA:
     put(r, A + 2, s, C_CYAN)
 f_str(3, A + 12, 'ST', 'ST')
 f_dec(4, A + 12, 'CNT', 2)
 put(4, A + 15, '张', C_WHITE)
-f_str(5, A + 12, 'WAV', 'YN')
+f_str(5, A + 12, 'RATE', 'YNR')
 put(5, A + 18, '采样率', C_CYAN)
 f_str(5, A + 25, 'RATE', 'RATE')
-f_str(6, A + 12, 'TXT', 'TXT')
-f_str(7, A + 12, 'FNT', 'FNT')
+f_str(6, A + 12, 'SUBF', 'SUBF')
+f_str(7, A + 12, 'SLP', 'SLPM')
 f_str(8, A + 12, 'ALM', 'ALM')
 for i in range(4):
     put(9, A + 12 + 6 * i, 'SW%d:' % (i + 1), C_GREY)
@@ -364,14 +376,15 @@ put(LOG_TOP - 1, 106, ' 条 ', C_GREY)
 box(28, 0, 31, COLS - 1, '命令行')
 put(CMD_ROW, 2, 'admin@player:~$ ', C_GREEN)
 assert put(CMD_ROW, 2, 'admin@player:~$ ', C_GREEN) == CMD_C0
-put(30, 2, '{1}A/B{6}选命令 {1}0~9{6}参数 {1}*{6}退格 {1}#{6}执行 {1}C/D{6}上/下一张 {2}│ {6}show<n> next prev '
-        'mode<0-3> bright<0-16> vol<0-16> eff<0-8> auto<0|1> alarm', C_GREY)
+put(30, 2, '{1}A/B{6}选 {1}0~9{6}参数 {1}*{6}退格 {1}#{6}执行 {2}│ {6}show<n> next prev mode<0-3> '
+        'bright/vol<0-16> eff<0-8> auto<0|1> alarm sleep[n]', C_GREY)
 assert put(30, 2, '') <= COLS - 1
 box(32, 0, 35, COLS - 1, '系统信息')
 put(33, 2, 'FPGA EG4S20BG256 · 主屏 HDMI2 1280x800@60Hz · 终端屏 HDMI1 1024x600@60Hz · '
         'SDRAM 4 bank 帧缓存 · 音频 48kHz', C_GREY)
-put(34, 2, '按键 KEY1 报警触发  KEY2 自动轮播/长按特效  KEY3 下一张/长按上一张   '
-        '拨码 SW1 报警布防  SW2 频谱  SW3 参数  SW4 音源', C_GREY)
+put(34, 2, '按键 KEY1 报警 KEY2 轮播/长按特效 KEY3 下/长按上一张 小键盘 C/D 上下张 '
+        '拨码 SW1 布防 SW2 频谱 SW3 参数 SW4 音源', C_GREY)
+assert put(33, 2, '') <= COLS - 1 and put(34, 2, '') <= COLS - 1
 # 状态栏 (第 36 行, 深灰底)
 put(36, 1, '键盘:', C_CYAN)
 put(36, 7, '4x4 矩阵 (A0~A3 = H16 H15 J16 K15, B0~B3 = G14 G16 F15 F14)', C_GREEN)
@@ -397,6 +410,7 @@ P_CMDCLR = len(ROM.w)
 ROM.w += P_CMDCLR_BODY
 P_CMDW = len(ROM.w)
 ROM.w += P_CMDW_BODY
+
 assert len(ROM.w) <= PROG_DEPTH, len(ROM.w)
 
 
@@ -524,7 +538,7 @@ class Model:
                 self.run(P_CMDCLR, None)
                 self.cur = CMD_C0
         elif k in (0x11, 0x12):
-            self.sel = (self.sel % 9 + 1) if k == 0x11 else (9 if self.sel <= 1 else self.sel - 1)
+            self.sel = (self.sel % NCMD + 1) if k == 0x11 else (NCMD if self.sel <= 1 else self.sel - 1)
             self.ndig = 0
             src = [0] * 32
             src[S['CMDSEL']] = self.sel
@@ -570,9 +584,12 @@ def render(vcode, vcolor, font, head, cur, blink):
 
 
 def src_vals(st=2, cnt=12, wav=1, txt=1, fnt=0, sw=(1, 0, 0, 0), alarm=0, pre=0, cur=2, fsm=0, prog=255,
-             eff=8, auto=1, wave=0, menu=0, amode=0, pmode=0, lv=(8, 8, 8, 8, 16), vu=9, rate=7, logn=0):
+             eff=8, auto=1, wave=0, menu=0, amode=0, pmode=0, lv=(8, 8, 8, 8, 16), vu=9, rate=7, logn=0,
+             slp=0, sleeping=0):
     v = [0] * 32
-    v[S['ST']], v[S['CNT']], v[S['WAV']], v[S['TXT']], v[S['FNT']] = st, cnt, wav, txt, fnt
+    v[S['ST']], v[S['CNT']] = st, cnt
+    v[S['SLP']] = 11 if sleeping else slp
+    v[S['SUBF']] = txt | (fnt << 1)
     v[S['ALM']] = 2 if alarm else (3 if pre else 1) if sw[0] else 0
     for i in range(4):
         v[S['SW1'] + i] = sw[i]
@@ -584,7 +601,7 @@ def src_vals(st=2, cnt=12, wav=1, txt=1, fnt=0, sw=(1, 0, 0, 0), alarm=0, pre=0,
     v[S['AMODE']], v[S['PMODE']] = amode, pmode
     for i, n in enumerate(['BRI', 'CON', 'TEMP', 'GAM', 'VOL']):
         v[S[n]] = lv[i]
-    v[S['VU']], v[S['RATE']], v[S['LOGN']] = vu, rate, logn
+    v[S['VU']], v[S['RATE']], v[S['LOGN']] = vu, ((rate or 8) if wav else 0), logn
     return v
 
 
@@ -605,23 +622,24 @@ def main():
     fdepth = len(font)
     write_rom(OUT_DIR, 'term_font_rom', font, 13, 'gen_term_rom.py 终端字库 8x16, addr = {字符码[8:0], 行[3:0]}',
               implement='32K', width=8, depth=fdepth)
-    write_rom(OUT_DIR, 'term_prog_rom', ROM.w, 11, 'gen_term_rom.py 终端微程序 (字符串 + 状态/日志/命令行程序)',
+    write_rom(OUT_DIR, 'term_prog_rom', ROM.w, 12, 'gen_term_rom.py 终端微程序 (字符串 + 状态/日志/命令行程序)',
               implement='9K', width=9, depth=PROG_DEPTH)
     write_ram(OUT_DIR, 'term_vram_c', vc, 13, 9, NCELL, 'gen_term_rom.py 终端显存: 字符码 (初值 = 界面模板)')
     write_ram(OUT_DIR, 'term_vram_a', va, 13, 3, NCELL, 'gen_term_rom.py 终端显存: 前景色 (初值 = 界面模板)')
     with open(os.path.join(OUT_DIR, 'term_prog.vh'), 'w', encoding='utf-8', newline='\n') as f:
         f.write('// 自动生成, 请勿手改: python/gen_term_rom.py\n')
-        f.write('localparam [10:0] P_STATUS = %d, P_LOG = %d, P_CMDCLR = %d, P_CMDW = %d;\n' % (P_STATUS, P_LOG, P_CMDCLR, P_CMDW))
+        f.write('localparam [11:0] P_STATUS = %d, P_LOG = %d, P_CMDCLR = %d, P_CMDW = %d;\n' % (P_STATUS, P_LOG, P_CMDCLR, P_CMDW))
+        f.write('localparam [3:0] NCMD = %d;\n' % NCMD)
         f.write('localparam FONT_DEPTH = %d;\n' % fdepth)
         f.write('localparam [5:0] LOG_TOP = %d, LOG_N = %d, CMD_ROW = %d;\n' % (LOG_TOP, LOG_N, CMD_ROW))
         f.write('localparam [6:0] CMD_C0 = %d, CMD_MAX = %d;\n' % (CMD_C0, CMD_MAX))
         f.write('localparam NEV = %d;\n' % len(EVENTS))
         for i, (n, _, _) in enumerate(EVENTS):
-            f.write('localparam [3:0] E_%s = %d;\n' % (n, i))
+            f.write('localparam [4:0] E_%s = %d;\n' % (n, i))
         f.write('// 事件表: {按值选消息, 有后缀, 后缀 STR 数据字[8:0], 消息 STR 数据字[8:0]}  (数据字 = {sz[1:0], 槽号[6:0]})\n'
-                'function [19:0] ev_tab;\n    input [3:0] e;\n    begin\n        case (e)\n')
+                'function [19:0] ev_tab;\n    input [4:0] e;\n    begin\n        case (e)\n')
         for i, (dm, bv, ds, hs) in enumerate(ROM.ev_d):
-            f.write("            4'd%d: ev_tab = {1'b%d, 1'b%d, 9'h%03x, 9'h%03x};  // %s\n"
+            f.write("            5'd%d: ev_tab = {1'b%d, 1'b%d, 9'h%03x, 9'h%03x};  // %s\n"
                     % (i, bv, hs, ds, dm, EVENTS[i][0]))
         f.write("            default: ev_tab = 20'h0;\n        endcase\n    end\nendfunction\n")
         f.write('// 调色板\nfunction [23:0] pal;\n    input [2:0] k;\n    begin\n        case (k)\n')

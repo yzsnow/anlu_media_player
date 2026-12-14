@@ -12,6 +12,7 @@
 #   sh run_sim.sh audio    只跑音频通路 WAV FIFO + 播放器 (约 3 分钟, 需要 numpy)
 #   sh run_sim.sh folder   加载器分类文件夹 IMG / MUSIC / SUB + 播放列表 PLAY.CFG (有 / 无播放列表各一次, 不在 all 中)
 #   sh run_sim.sh fit      加载器任意分辨率图片: 等比缩放 + 黑边逐张核对哈希, 随机写反压 (不在 all 中)
+#   sh run_sim.sh settings 加载器掉电记忆 SETTINGS.BIN 读写 / 写超时 / 看门狗 (约 10 分钟, 不在 all 中)
 #   sh run_sim.sh hotplug  加载器空闲心跳 / 空闲拔卡 / 快速换卡 (约 10 分钟, 不在 all 中)
 #   sh run_sim.sh stress   加载器压力测试 (约 45 分钟): 接近实际 TF 卡的读延迟 + 48kHz 立体声 WAV,
 #                          统计加载图片期间的音频 FIFO 欠载 (不在 all 中)
@@ -39,6 +40,13 @@ if [ "$what" = folder ]; then
         $VVP -n tb_folder.vvp | tee tb_folder$v.log
         grep -q "FOLDER PASS" tb_folder$v.log || rc=1
     done
+fi
+if [ "$what" = settings ]; then
+    $PY mkdisk.py --folder --settings || exit 1
+    $IV -g2005 -DSETTINGS -I . -I $H/player -o tb_settings.vvp         tb_loader.v sd_card_top_stub.v $H/player/sd_media_loader.v $H/player/bmp_fit_scaler.v || exit 1
+    $VVP -n tb_settings.vvp | tee tb_settings.log
+    grep -q "SETTINGS PASS" tb_settings.log || rc=1
+    $PY mkdisk.py > /dev/null     # 恢复功能仿真用的镜像
 fi
 if [ "$what" = fit ]; then
     $PY mkdisk.py --fit || exit 1

@@ -14,6 +14,7 @@
 //   * 退格 (无参数时清除命令), # 校验后执行, C/D 直接执行 上一张/下一张.
 //   命令号: 1 show <1~图片数>  2 next  3 prev  4 mode <0~3>  5 bright <0~16>  6 vol <0~16>  7 eff <0~8>
 //           8 auto <0|1>  9 alarm (需 SW1 布防)
+//           10 sleep [n] (不带参数 = 主屏立即休眠, 参数 cmd_arg = 127; n = 休眠分钟数 0~99, 0 = 关)
 //   执行 = cmd_tgl 翻转, cmd_op / cmd_arg 保持到下一条命令 (player_ctrl 同步后执行, show 的参数已减 1);
 //   成功写日志 "CMD 执行 <命令> <参数>", 失败写 WARN (未选命令 / 参数错误 / 未布防 / 报警中 / TF 卡未就绪) 且不执行.
 //
@@ -56,6 +57,13 @@ module term_top #(
     input      [2:0]  fsm,                // 状态机 0 空闲 1 搜索BMP 2 写入SDRAM 3 OSD叠加 4 错误
     input      [2:0]  rate,
     input      [3:0]  sw,                 // 拨码开关 SW4..SW1 (异步, 内部同步)
+    input      [3:0]  slp_lvl,            // 休眠档位 0~10
+    input             sleep_on,           // 主屏休眠中
+    input             sleep_src,          // 最近一次休眠原因 0 无操作 1 终端
+    input      [1:0]  set_st,             // 掉电记忆: 0 未检查 1 已恢复 2 卡上没有 / 无效
+    input      [7:0]  sv_cnt,             // 设置写入次数
+    input      [3:0]  sv_err,             // 设置写入失败次数
+    input      [7:0]  wdt_cnt,            // 加载器看门狗触发次数
     // ---- 键盘 (预留, clk 域) ----
     input             kb_vld,
     input      [7:0]  kb_ascii,
@@ -70,21 +78,22 @@ module term_top #(
     // ---- 命令输出 (clk 域, 电平保持; 接 player_ctrl, 对方同步) ----
     output reg        cmd_tgl,
     output reg [3:0]  cmd_op,
-    output reg [4:0]  cmd_arg
+    output reg [6:0]  cmd_arg
 );
 `include "term_prog.vh"
 
 //===========================================================================
 // 状态采样: src_clk 域保持寄存器 + toggle 握手
 //===========================================================================
-localparam SNW = 3+5+1+1+1+8+4+4+1+2+1+2+25+1+1+2+1+4+1+3+3+4;   // 79
+localparam SNW = 3+5+1+1+1+8+4+4+1+2+1+2+25+1+1+2+1+4+1+3+3+4 + 4+1+1+2+8+4+8;   // 107
 reg  [3:0] sw_m, sw_s;
 always @(posedge src_clk) begin
     sw_m <= sw;
     sw_s <= sw_m;
 end
 wire [SNW-1:0] snap_in = {st, img_cnt, wav_ok, txt_ok, fnt_ok, load_prog, cur_img, eff_sel, auto_on, amode,
-                          menu_on, pmode, bri, con, temp, gam, vol, wave_on, alarm_on, alm_src, preheat, vu, msg_bad, fsm, rate, sw_s};
+                          menu_on, pmode, bri, con, temp, gam, vol, wave_on, alarm_on, alm_src, preheat, vu, msg_bad, fsm, rate, sw_s,
+                          slp_lvl, sleep_on, sleep_src, set_st, sv_cnt, sv_err, wdt_cnt};
 reg            req_t, ack_t;
 reg  [2:0]     req_s;
 reg  [SNW-1:0] hold;
@@ -131,8 +140,11 @@ end
 wire [2:0] s_st;   wire [4:0] s_cnt;  wire s_wav, s_txt, s_fnt; wire [7:0] s_prog; wire [3:0] s_cur, s_eff;
 wire s_auto;       wire [1:0] s_amode; wire s_menu; wire [1:0] s_pmode; wire [4:0] s_bri, s_con, s_temp, s_gam, s_vol;
 wire s_wave, s_alarm; wire [1:0] s_asrc; wire s_pre; wire [3:0] s_vu; wire s_bad; wire [2:0] s_fsm, s_rate; wire [3:0] s_sw;
+wire [3:0] s_slv; wire s_slp, s_ssrc; wire [1:0] s_setst; wire [7:0] s_svc; wire [3:0] s_sve;
+wire [7:0] s_wdt;
 assign {s_st, s_cnt, s_wav, s_txt, s_fnt, s_prog, s_cur, s_eff, s_auto, s_amode, s_menu, s_pmode,
-        s_bri, s_con, s_temp, s_gam, s_vol, s_wave, s_alarm, s_asrc, s_pre, s_vu, s_bad, s_fsm, s_rate, s_sw} = snap;
+        s_bri, s_con, s_temp, s_gam, s_vol, s_wave, s_alarm, s_asrc, s_pre, s_vu, s_bad, s_fsm, s_rate, s_sw,
+        s_slv, s_slp, s_ssrc, s_setst, s_svc, s_sve, s_wdt} = snap;
 
 //===========================================================================
 // 运行时间 hh:mm:ss (BCD)
@@ -181,8 +193,11 @@ reg            lg_ok, lg_bad;             // 引擎: 命令执行 / 命令错误
 wire [2:0] p_st;   wire [4:0] p_cnt;  wire p_wav, p_txt, p_fnt; wire [7:0] p_prog; wire [3:0] p_cur, p_eff;
 wire p_auto;       wire [1:0] p_amode; wire p_menu; wire [1:0] p_pmode; wire [4:0] p_bri, p_con, p_temp, p_gam, p_vol;
 wire p_wave, p_alarm; wire [1:0] p_asrc; wire p_pre; wire [3:0] p_vu; wire p_bad; wire [2:0] p_fsm, p_rate; wire [3:0] p_sw;
+wire [3:0] p_slv; wire p_slp, p_ssrc; wire [1:0] p_setst; wire [7:0] p_svc; wire [3:0] p_sve;
+wire [7:0] p_wdt;
 assign {p_st, p_cnt, p_wav, p_txt, p_fnt, p_prog, p_cur, p_eff, p_auto, p_amode, p_menu, p_pmode,
-        p_bri, p_con, p_temp, p_gam, p_vol, p_wave, p_alarm, p_asrc, p_pre, p_vu, p_bad, p_fsm, p_rate, p_sw} = prev;
+        p_bri, p_con, p_temp, p_gam, p_vol, p_wave, p_alarm, p_asrc, p_pre, p_vu, p_bad, p_fsm, p_rate, p_sw,
+        p_slv, p_slp, p_ssrc, p_setst, p_svc, p_sve, p_wdt} = prev;
 
 wire [NEV-1:0] ev_set;
 assign ev_set[E_BOOT]  = 1'b0;
@@ -200,19 +215,29 @@ assign ev_set[E_WAV]   = s_wav   & ~p_wav;
 assign ev_set[E_BAD]   = s_bad   & ~p_bad;
 assign ev_set[E_CMD]   = 1'b0;
 assign ev_set[E_CMDERR] = 1'b0;
+assign ev_set[E_SLEEP] = s_slp   != p_slp;
+wire   set_chg_st  = (s_setst != p_setst) && (s_setst != 2'd0);
+wire   set_chg_ok  = s_svc != p_svc;
+wire   set_chg_err = s_sve != p_sve;
+assign ev_set[E_SET]   = set_chg_st | set_chg_ok | set_chg_err;
+assign ev_set[E_WDT]   = s_wdt   != p_wdt;
 
 // 引擎取走的事件 (清待处理位)
-reg  [3:0]     ev_k;
+reg  [4:0]     ev_k;
 reg            ev_take;
+reg  [1:0]     set_why;                    // SET 事件的消息: 0 已恢复 1 未找到 2 已写入 3 写入错误
 always @(posedge clk) begin
     if (rst) begin
         snap_first <= 1'b1;
         prev       <= {SNW{1'b0}};
         pend       <= {{(NEV-1){1'b0}}, 1'b1};     // 上电日志
+        set_why    <= 2'd0;
     end else begin
         if (snap_new) begin
             prev       <= snap;
             snap_first <= 1'b0;
+            if (!snap_first && (set_chg_st | set_chg_ok | set_chg_err))
+                set_why <= set_chg_err ? 2'd3 : set_chg_ok ? 2'd2 : (s_setst == 2'd1) ? 2'd0 : 2'd1;
         end
         // 先清已取走的, 再置新事件 (同一拍再次发生不丢)
         pend <= (pend & ~(ev_take ? ({{(NEV-1){1'b0}}, 1'b1} << ev_k) : {NEV{1'b0}}))
@@ -223,10 +248,10 @@ always @(posedge clk) begin
 end
 
 // 最低位优先
-reg  [3:0] ev_pick;
+reg  [4:0] ev_pick;
 integer    ei;
 always @(*) begin
-    ev_pick = 4'd0;
+    ev_pick = 5'd0;
     for (ei = NEV - 1; ei >= 0; ei = ei - 1)
         if (pend[ei]) ev_pick = ei;
 end
@@ -239,7 +264,7 @@ reg  [2:0] lg_err;
 
 // 事件值 (选消息 / 后缀) 与数值
 function [7:0] ev_value;
-    input [3:0] e;
+    input [4:0] e;
     begin
         case (e)
             E_ST:    ev_value = {5'd0, s_st};
@@ -253,6 +278,8 @@ function [7:0] ev_value;
             E_AMODE: ev_value = {6'd0, s_amode};
             E_CMD:   ev_value = {4'd0, lg_op};
             E_CMDERR: ev_value = {5'd0, lg_err};
+            E_SLEEP: ev_value = {6'd0, s_ssrc, s_slp};
+            E_SET:   ev_value = {6'd0, set_why};
             default: ev_value = 8'd0;
         endcase
     end
@@ -267,7 +294,7 @@ localparam [3:0] S_IDLE = 4'd0, S_FETCH = 4'd1, S_EXEC = 4'd2, S_DATA = 4'd3, S_
 localparam [4:0] SRC_ESUF = 5'd29, SRC_EMSG = 5'd30, SRC_EARG = 5'd31;
 
 reg  [3:0]  es;
-reg  [10:0] pc, ret;
+reg  [11:0] pc, ret;
 reg         in_str, task_log, task_cw;
 reg  [1:0]  op;
 reg  [4:0]  op_src;
@@ -282,10 +309,10 @@ reg  [7:0]  log_total;
 reg  [21:0] ev_t;
 reg  [7:0]  ev_val, ev_arg;
 reg         ev_has;
-reg         kb_pend;
-reg  [7:0]  kb_char;
+reg         kb_pend, kb_pend2;               // 按键缓存 2 级 (引擎忙时同时按下的第二个键不丢)
+reg  [7:0]  kb_char, kb_char2;
 reg  [6:0]  cur;
-reg  [3:0]  cmd_sel;                      // 0 = 未选, 1~9
+reg  [3:0]  cmd_sel;                      // 0 = 未选, 1~NCMD
 reg  [1:0]  ndig;
 reg  [3:0]  d_hi, d_lo;
 
@@ -307,9 +334,8 @@ function [7:0] src_val;
         case (s)
             5'd0:  src_val = {5'd0, s_st};
             5'd1:  src_val = {3'd0, s_cnt};
-            5'd2:  src_val = {7'd0, s_wav};
-            5'd3:  src_val = {7'd0, s_txt};
-            5'd4:  src_val = {7'd0, s_fnt};
+            5'd2:  src_val = s_slp ? 8'd11 : {4'd0, s_slv};       // 休眠档位 / 休眠中
+            5'd3:  src_val = {6'd0, s_fnt, s_txt};
             5'd5:  src_val = s_alarm ? 8'd2 : !s_sw[0] ? 8'd0 : s_pre ? 8'd3 : 8'd1;
             5'd6:  src_val = {7'd0, s_sw[0]};
             5'd7:  src_val = {7'd0, s_sw[1]};
@@ -331,7 +357,7 @@ function [7:0] src_val;
             5'd23: src_val = {3'd0, s_gam};
             5'd24: src_val = {3'd0, s_vol};
             5'd25: src_val = {4'd0, s_vu};
-            5'd26: src_val = {5'd0, s_rate};
+            5'd26: src_val = !s_wav ? 8'd0 : (s_rate == 3'd0) ? 8'd8 : {5'd0, s_rate};
             5'd28: src_val = log_total;
             5'd27: src_val = {4'd0, cmd_sel};
             5'd31: src_val = ev_arg;
@@ -367,7 +393,7 @@ wire [19:0] evt   = ev_tab(ev_k);         // {按值选, 有后缀, 后缀数据
 wire [8:0]  str_d = (op_src == SRC_EMSG) ? evt[8:0] : (op_src == SRC_ESUF) ? evt[17:9] : q;
 wire [7:0]  str_i = {1'b0, str_d[6:0]} + v;
 wire [12:0] str_a = (str_d[8:7] == 2'd0) ? {1'b0, str_i, 4'd0} :
-                    (str_d[8:7] == 2'd1) ? {str_i, 5'd0} : {str_i[6:0], 6'd0};
+                    (str_d[8:7] == 2'd1) ? {str_i, 5'd0} : {str_i[6:0], 6'd0};    // 只用低 12 位
 
 // 命令校验 (S_KB 中按下 # / C / D 时使用)
 wire       x_hot  = (kb_char == 8'h13) || (kb_char == 8'h14);
@@ -375,6 +401,7 @@ wire [3:0] x_op   = (kb_char == 8'h13) ? 4'd3 : (kb_char == 8'h14) ? 4'd2 : cmd_
 wire [1:0] x_nd   = x_hot ? 2'd0 : ndig;
 wire [6:0] x_val  = (ndig == 2'd2) ? ({d_hi, 3'd0} + {2'd0, d_hi, 1'b0} + {3'd0, d_lo}) : {3'd0, d_hi};
 wire       x_need = (x_op == 4'd1) || (x_op >= 4'd4 && x_op <= 4'd8);
+wire       x_opt  = (x_op == 4'd10);                   // sleep: 参数可省略
 reg  [6:0] x_max;
 always @(*) begin
     case (x_op)
@@ -383,6 +410,7 @@ always @(*) begin
         4'd5, 4'd6: x_max = 7'd16;
         4'd7:       x_max = 7'd8;
         4'd8:       x_max = 7'd1;
+        4'd10:      x_max = 7'd99;
         default:    x_max = 7'd0;
     endcase
 end
@@ -390,21 +418,22 @@ wire       x_e0   = (x_op == 4'd0);
 wire       x_e3   = s_alarm;
 wire       x_e2   = (x_op == 4'd9) && !s_sw[0];
 wire       x_e4   = (x_op >= 4'd1 && x_op <= 4'd3) && !(s_st == 3'd2 && s_cnt != 5'd0);
-wire       x_e1   = x_need && (x_nd == 2'd0 || x_val > x_max || (x_op == 4'd1 && x_val == 7'd0));
+wire       x_e1   = (x_need && (x_nd == 2'd0 || x_val > x_max || (x_op == 4'd1 && x_val == 7'd0))) ||
+                    (x_opt && x_nd != 2'd0 && x_val > x_max);
 wire       x_ok   = !(x_e0 | x_e1 | x_e2 | x_e3 | x_e4);
 wire [2:0] x_err  = x_e0 ? 3'd0 : x_e3 ? 3'd3 : x_e2 ? 3'd2 : x_e4 ? 3'd4 : 3'd1;
 
 always @(posedge clk) begin
     if (rst) begin
-        es <= S_IDLE; pc <= 11'd0; ret <= 11'd0; in_str <= 1'b0; task_log <= 1'b0; task_cw <= 1'b0;
+        es <= S_IDLE; pc <= 12'd0; ret <= 12'd0; in_str <= 1'b0; task_log <= 1'b0; task_cw <= 1'b0;
         op <= OPS_STR; op_src <= 5'd0; row <= 6'd0; col <= 7'd0; tgt <= 7'd0; colr <= 3'd1;
         v <= 8'd0; k <= 4'd0; lead <= 1'b0; dtrim <= 1'b0; dzero <= 1'b0;
         log_wr <= 4'd0; log_cnt <= 4'd0; log_total <= 8'd0;
-        ev_k <= 4'd0; ev_take <= 1'b0; ev_val <= 8'd0; ev_arg <= 8'd0; ev_has <= 1'b0; ev_t <= 22'd0;
-        kb_pend <= 1'b0; kb_char <= 8'd0; lg_ok <= 1'b0; lg_bad <= 1'b0; cur <= CMD_C0;
+        ev_k <= 5'd0; ev_take <= 1'b0; ev_val <= 8'd0; ev_arg <= 8'd0; ev_has <= 1'b0; ev_t <= 22'd0;
+        kb_pend <= 1'b0; kb_char <= 8'd0; kb_pend2 <= 1'b0; kb_char2 <= 8'd0; lg_ok <= 1'b0; lg_bad <= 1'b0; cur <= CMD_C0;
         cmd_sel <= 4'd0; ndig <= 2'd0; d_hi <= 4'd0; d_lo <= 4'd0;
         lg_op <= 4'd0; lg_val <= 7'd0; lg_has <= 1'b0; lg_err <= 3'd0;
-        cmd_tgl <= 1'b0; cmd_op <= 4'd0; cmd_arg <= 5'd0;
+        cmd_tgl <= 1'b0; cmd_op <= 4'd0; cmd_arg <= 7'd0;
         we <= 1'b0; waddr <= 13'd0; wcode <= 9'd0; wcol <= 3'd0;
     end else begin
         we       <= 1'b0;
@@ -414,6 +443,9 @@ always @(posedge clk) begin
         if (kb_vld && !kb_pend) begin
             kb_pend <= 1'b1;
             kb_char <= kb_ascii;
+        end else if (kb_vld && !kb_pend2) begin
+            kb_pend2 <= 1'b1;
+            kb_char2 <= kb_ascii;
         end
         case (es)
         S_IDLE: begin
@@ -441,7 +473,7 @@ always @(posedge clk) begin
             end
         end
         S_FETCH: begin
-            pc <= pc + 11'd1;
+            pc <= pc + 12'd1;
             es <= S_EXEC;
         end
         S_EXEC: begin
@@ -455,12 +487,12 @@ always @(posedge clk) begin
                 op <= OPS_STR;
                 v  <= (q[4:0] == SRC_EMSG) ? (evt[19] ? ev_val : 8'd0) :
                       (q[4:0] == SRC_ESUF) ? ev_val : src_val(q[4:0]);
-                pc <= pc + 11'd1;
+                pc <= pc + 12'd1;
                 es <= S_DATA;
             end else if (q < 9'h1C0) begin                     // DEC
                 op <= OPS_DEC;
                 v  <= src_val(q[4:0]);
-                pc <= pc + 11'd1;
+                pc <= pc + 12'd1;
                 es <= S_DATA;
             end else if (q < 9'h1E0) begin                     // BAR
                 v  <= src_val(q[4:0]);
@@ -481,16 +513,16 @@ always @(posedge clk) begin
                 es <= S_TIME;
             end else if (q == 9'h1E3) begin                    // PAD
                 op <= OPS_PAD;
-                pc <= pc + 11'd1;
+                pc <= pc + 12'd1;
                 es <= S_DATA;
             end else if (q == 9'h1E4) begin                    // SETPOS r, c
                 op <= OPS_POS;
-                pc <= pc + 11'd1;
+                pc <= pc + 12'd1;
                 es <= S_DATA;
             end else if (q == 9'h1E5) begin                    // SETPOS_LOG c
                 row <= LOG_TOP + {2'd0, log_wr};
                 op  <= OPS_POS;
-                pc  <= pc + 11'd1;
+                pc  <= pc + 12'd1;
                 es  <= S_DATA2;
             end else begin                                     // SETCOL
                 colr <= q[2:0];
@@ -504,7 +536,7 @@ always @(posedge clk) begin
                     es <= S_FETCH;
                 else begin
                     ret    <= pc;
-                    pc     <= str_a[10:0];
+                    pc     <= str_a[11:0];
                     in_str <= 1'b1;
                     es     <= S_FETCH;
                 end
@@ -518,7 +550,7 @@ always @(posedge clk) begin
             end
             OPS_POS: begin
                 row <= q[5:0];
-                pc  <= pc + 11'd1;
+                pc  <= pc + 12'd1;
                 es  <= S_DATA2;
             end
             default: begin                                     // PAD
@@ -568,7 +600,11 @@ always @(posedge clk) begin
                 es <= S_FETCH;
         end
         S_KB: begin
-            kb_pend <= 1'b0;
+            // 取走当前键: 第二级前移 (本拍新到的键补进来)
+            kb_pend  <= kb_pend2 | kb_vld;
+            kb_char  <= kb_pend2 ? kb_char2 : kb_ascii;
+            kb_pend2 <= kb_pend2 & kb_vld;
+            kb_char2 <= kb_ascii;
             es      <= S_IDLE;
             if (kb_char >= 8'h30 && kb_char <= 8'h39) begin        // 数字: 选了命令才接受, 最多 2 位
                 if (cmd_sel != 4'd0 && ndig != 2'd2) begin
@@ -591,8 +627,8 @@ always @(posedge clk) begin
                     es       <= S_FETCH;
                 end
             end else if (kb_char == 8'h11 || kb_char == 8'h12) begin  // A / B 选命令
-                cmd_sel  <= (kb_char == 8'h11) ? ((cmd_sel >= 4'd9) ? 4'd1 : cmd_sel + 4'd1)
-                                               : ((cmd_sel <= 4'd1) ? 4'd9 : cmd_sel - 4'd1);
+                cmd_sel  <= (kb_char == 8'h11) ? ((cmd_sel >= NCMD) ? 4'd1 : cmd_sel + 4'd1)
+                                               : ((cmd_sel <= 4'd1) ? NCMD : cmd_sel - 4'd1);
                 ndig     <= 2'd0;
                 pc       <= P_CMDW;
                 task_log <= 1'b0;
@@ -602,10 +638,11 @@ always @(posedge clk) begin
                 if (x_ok) begin
                     cmd_tgl <= ~cmd_tgl;
                     cmd_op  <= x_op;
-                    cmd_arg <= !x_need ? 5'd0 : (x_op == 4'd1) ? x_val[4:0] - 5'd1 : x_val[4:0];
+                    cmd_arg <= x_opt ? ((x_nd == 2'd0) ? 7'd127 : x_val) :
+                               !x_need ? 7'd0 : (x_op == 4'd1) ? x_val - 7'd1 : x_val;
                     lg_op   <= x_op;
                     lg_val  <= x_val;
-                    lg_has  <= x_need;
+                    lg_has  <= x_need | (x_opt && x_nd != 2'd0);
                     lg_ok   <= 1'b1;
                 end else begin
                     lg_err  <= x_err;

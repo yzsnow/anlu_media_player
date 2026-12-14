@@ -11,10 +11,13 @@
 用法:  python gen_osd_rom.py        (输出到 ../player/)
 """
 import os
+import sys
 from PIL import Image, ImageDraw, ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT_DIR = os.path.join(HERE, '..', 'player')
+sys.path.insert(0, HERE)
+from rom_util import write_rom          # noqa: E402
 FONT_CN = "C:/Windows/Fonts/simsun.ttc"
 
 # ---------------- 硬件中用到的字符串 (sid 与 RTL 中 localparam 一一对应) ----------------
@@ -40,15 +43,15 @@ STRINGS = [
     ("S_EFF_AUTO", "特效轮换"),
     ("S_AUD_WAV",  "WAV音乐 "),
     ("S_AUD_TONE", "音阶测试"),
-    ("S_MARQUEE",  "欢迎使用智能多媒体信息展示终端系统 -- 支持多图片轮播、八种转场特效、OSD字幕叠加与WAV音频播放 -- 根目录放入SUB.TXT可自定义字幕"),
+    ("S_MARQUEE",  "欢迎使用智能多媒体信息展示终端系统 -- 支持多图片轮播、八种转场特效、OSD字幕与WAV音频播放 -- 根目录放入SUB.TXT可自定义字幕"),
     ("S_LOADING",  "加载中..."),
     ("S_RATES",    "  --   8kHz 11kHz 16kHz 22kHz 32kHz 44kHz 48kHz"),
     ("S_BADIMG",   "图片格式错误"),
     ("S_NOWAV",    "无文件"),
-    # 参数调节菜单 (SW3): 标题 / 7 个菜单项 (每项 8 列, 第 0~55 列) + 复位行说明 (第 56 列起)
-    #                     + 画面模式名 (第 72 列起, 每个 8 列) / 按键说明
+    # 参数调节菜单 (SW3): 标题 / 8 个菜单项 (每项 8 列, 第 0~63 列) + 复位行说明 (第 64 列起)
+    #                     + 画面模式名 (第 80 列起, 每个 8 列) / 按键说明
     ("S_MENU_T",   "显示参数调节 (SW3)"),
-    ("S_MENU_IT",  "模式    亮度    对比度  色温    伽马    音量    复位    按 KEY2 复位    "
+    ("S_MENU_IT",  "模式    亮度    对比度  色温    伽马    音量    休眠    复位    按 KEY2 复位    "
                    "正常    日间    夜间    护眼    "),
     ("S_MENU_H",   "KEY3: 下一项/长按上一项  KEY2: +1/长按 -1"),
 ]
@@ -172,7 +175,9 @@ def main():
         f.write("\n        default: q <= 8'h00;\n    endcase\nend\nendmodule\n")
 
     # ---- string ROM ----
-    lines = []
+    # 4096 x 9 bit, 空位为空格 0x20. 综合放进 4 块 BRAM9K (EG_LOGIC_BRAM + osd_str_rom.mif);
+    # 原来的 case 写法 TD 不会推断成 BRAM, 要占约 1400 LUT
+    rom = [0x20] * (32 << 7)
     params = []
     for sid, (name, s) in enumerate(STRINGS):
         codes = encode(s, cs)
@@ -180,18 +185,15 @@ def main():
         params.append("localparam [4:0] %-12s = 5'd%d;" % (name, sid))
         params.append("localparam [7:0] %-12s = 8'd%d;" % ('L' + name[1:], len(codes)))
         for i, c in enumerate(codes):
-            if c != 0x20:
-                lines.append("        12'h%03x: q <= 9'h%03x;" % ((sid << 7) | i, c))
-    with open(os.path.join(OUT_DIR, 'osd_str_rom.v'), 'w', encoding='utf-8') as f:
-        f.write("// 自动生成, 请勿手改: python/gen_osd_rom.py\n")
-        f.write("// 字符串 ROM, addr = {sid[4:0], col[6:0]}, 输出 9 bit 字符码, 1 拍同步读\n")
-        f.write("module osd_str_rom(\n    input             clk,\n    input      [11:0] addr,\n    output reg [8:0]  q\n);\n")
-        f.write("always @(posedge clk) begin\n    case (addr)\n")
-        f.write('\n'.join(lines))
-        f.write("\n        default: q <= 9'h020;\n    endcase\nend\nendmodule\n")
+            rom[(sid << 7) | i] = c
+    write_rom(OUT_DIR, 'osd_str_rom', rom, 12,
+              'gen_osd_rom.py 字符串 ROM, addr = {sid[4:0], col[6:0]}, 输出 9 bit 字符码, 空位为空格 0x20',
+              implement="9K", width=9)
     with open(os.path.join(OUT_DIR, 'osd_str_ids.vh'), 'w', encoding='utf-8') as f:
         f.write("// 自动生成: 字符串编号 (与 osd_str_rom.v 对应)\n")
         f.write('\n'.join(params) + '\n')
+        f.write("localparam [8:0] CH_OFF = 9'h%03x;   // 汉字 关 的左半字 (右半字 +1), 菜单 休眠 为 0 时显示\n"
+                % cn_code(cs.index('关')))
         f.write("localparam [7:0] S_MARQUEE_LEN = 8'd%d;\n" % len(encode(STRINGS[[n for n, _ in STRINGS].index('S_MARQUEE')][1], cs)))
 
     # 预览

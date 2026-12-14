@@ -206,6 +206,14 @@ wire [16:0] ld_wav_rate;
 wire [9:0]  ld_txt_len;
 wire        ld_txt_ok;
 wire        ld_fnt_ok;
+// 掉电记忆 / 看门狗 / 计数 (sd_card_clk 域)
+wire        set_tgl;                // 加载器 -> 播放器: 读到有效设置 (toggle, set_data 保持)
+wire [39:0] set_data;
+wire        save_tgl;               // 播放器 -> 加载器: 请求保存 (toggle, save_data 保持)
+wire [39:0] save_data;
+wire [1:0]  ld_set_st;
+wire [7:0]  ld_sv_cnt, ld_wdt_cnt;
+wire [3:0]  ld_sv_err;
 
 //---------------------------------------------------------------------------
 // TF 卡媒体加载器
@@ -272,7 +280,15 @@ sd_media_loader #(
     .wav_rate            (ld_wav_rate),
     .txt_len             (ld_txt_len),
     .txt_ok              (ld_txt_ok),
-    .fnt_ok              (ld_fnt_ok)
+    .fnt_ok              (ld_fnt_ok),
+    .save_tgl            (save_tgl),
+    .save_data           (save_data),
+    .set_tgl             (set_tgl),
+    .set_data            (set_data),
+    .set_st              (ld_set_st),
+    .sv_cnt              (ld_sv_cnt),
+    .sv_err              (ld_sv_err),
+    .wdt_cnt             (ld_wdt_cnt)
 );
 
 // mem_clk 域把 write_finish 单拍转成 toggle, 供 sd_card_clk 域同步
@@ -305,9 +321,10 @@ async_fifo #(
 //---------------------------------------------------------------------------
 // 加载器状态同步到 video_clk (连续两拍相同才更新, 避免多比特跳变)
 //---------------------------------------------------------------------------
-localparam SW = 3 + 5 + 4 + 8 + 1 + 3 + 1 + 10 + 1 + 1;
+localparam SW = 3 + 5 + 4 + 8 + 1 + 3 + 1 + 10 + 1 + 1 + 2 + 8 + 4 + 8;
 wire [SW-1:0] st_sd = {ld_status, ld_img_count, ld_load_img, ld_load_prog, ld_wav_ok,
-                       ld_rate_code, ld_txt_ok, ld_txt_len, ld_fnt_ok, ld_loading};
+                       ld_rate_code, ld_txt_ok, ld_txt_len, ld_fnt_ok, ld_loading,
+                       ld_set_st, ld_sv_cnt, ld_sv_err, ld_wdt_cnt};
 reg  [SW-1:0] st_s0, st_s1, st_v;
 always @(posedge video_clk or posedge rst_vid) begin
     if (rst_vid) begin
@@ -324,8 +341,12 @@ wire [3:0]  v_load_img;
 wire [7:0]  v_load_prog;
 wire        v_wav_ok, v_txt_ok, v_fnt_ok, v_loading;
 wire [9:0]  v_txt_len;
+wire [1:0]  v_set_st;
+wire [7:0]  v_sv_cnt, v_wdt_cnt;
+wire [3:0]  v_sv_err;
 assign {v_status, v_img_count, v_load_img, v_load_prog, v_wav_ok,
-        v_rate_code, v_txt_ok, v_txt_len, v_fnt_ok, v_loading} = st_v;
+        v_rate_code, v_txt_ok, v_txt_len, v_fnt_ok, v_loading,
+        v_set_st, v_sv_cnt, v_sv_err, v_wdt_cnt} = st_v;
 
 //---------------------------------------------------------------------------
 // 视频时序 + 播放控制 + 合成
@@ -352,7 +373,9 @@ wire        wave_on;
 wire        alarm_on;               // 应急报警 (video_clk)
 wire        term_cmd_tgl;           // 第二屏终端命令 (term_clk 域 toggle + 保持的 op/arg, player_ctrl 内同步)
 wire [3:0]  term_cmd_op;
-wire [4:0]  term_cmd_arg;
+wire [6:0]  term_cmd_arg;
+wire [3:0]  slp_lvl;                // 休眠档位
+wire        sleep_on, sleep_src;    // 主屏休眠
 wire [15:0] alm_bcd;                // 报警持续时间 mm:ss
 wire [1:0]  alm_src;                // 报警来源 0 KEY1 1 烟雾 2 火焰 3 终端命令
 wire        preheat;                // MQ-2 预热中
@@ -428,6 +451,13 @@ player_ctrl #(
     .temp_lvl   (temp_lvl),
     .gam_lvl    (gam_lvl),
     .vol_lvl    (vol_lvl),
+    .slp_lvl    (slp_lvl),
+    .sleep_on   (sleep_on),
+    .sleep_src  (sleep_src),
+    .set_tgl    (set_tgl),
+    .set_data   (set_data),
+    .save_tgl   (save_tgl),
+    .save_data  (save_data),
     .wave_on    (wave_on),
     .alarm_on   (alarm_on),
     .alm_bcd    (alm_bcd),
@@ -464,6 +494,8 @@ video_compositor u_compositor(
     .temp_lvl   (temp_lvl),
     .gam_lvl    (gam_lvl),
     .vol_lvl    (vol_lvl),
+    .slp_lvl    (slp_lvl),
+    .sleep_on   (sleep_on),
     .wave_on    (wave_on),
     .aud_tgl    (aud_tgl),
     .aud_l      (aud_l_h),
@@ -678,23 +710,19 @@ seg_scan8 seg_scan_m0(
 //---------------------------------------------------------------------------
 // 音频: WAV / 旋律 -> I2S -> HDMI 音频包
 //---------------------------------------------------------------------------
-wire        audio_i2s_bclk;
-wire        audio_i2s_lrck;
-wire        audio_i2s_dout;
-wire        audio_valid;
-wire [23:0] audio_left_data;
-wire [23:0] audio_right_data;
 wire        acr_valid;
 wire [19:0] acr_cts;
 wire [19:0] acr_n;
 
+wire        pcm_tgl;                // 并行样本 (audio_mclk 域, 翻转 + 保持)
+wire [23:0] pcm_l, pcm_r;
 audio_i2s_player #(.AW(WAV_AW)) u_audio(
     .I_mclk     (audio_mclk),
     .I_rst      (rst_aud),
     .amode      (amode),
     .wav_ok     (ld_wav_ok),
     .wav_rate   (ld_wav_rate),
-    .vol_lvl    (vol_lvl),
+    .vol_lvl    (sleep_on ? 5'd0 : vol_lvl),   // 休眠静音
     .fifo_rd    (wav_rd),
     .fifo_data  (wav_rdata),
     .fifo_empty (wav_empty),
@@ -702,22 +730,32 @@ audio_i2s_player #(.AW(WAV_AW)) u_audio(
     .vu         (vu),
     .xrun       (aud_xrun),
     .buzz       (buzzer),
-    .O_i2s_BCLK (audio_i2s_bclk),
-    .O_i2s_LRCK (audio_i2s_lrck),
-    .O_i2s_DOUT (audio_i2s_dout)
+    .O_i2s_BCLK (),
+    .O_i2s_LRCK (),
+    .O_i2s_DOUT (),
+    .O_pcm_tgl  (pcm_tgl),
+    .O_pcm_l    (pcm_l),
+    .O_pcm_r    (pcm_r)
 );
 
-// I2S 接收与 ACR (CTS = 每 N/128 个音频样本内的像素时钟数) 必须在 HDMI 像素时钟域
-I2S_receiver u_I2S_receiver(
-    .I_clk              (pix_clk),
-    .I_rst              (rst_pix),
-    .I_i2s_BCLK         (audio_i2s_bclk),
-    .I_i2s_LRCK         (audio_i2s_lrck),
-    .I_i2s_DOUT         (audio_i2s_dout),
-    .O_audio_valid      (audio_valid),
-    .O_audio_left_data  (audio_left_data),
-    .O_audio_right_data (audio_right_data)
-);
+// 样本进入 HDMI 像素时钟域 (ACR: CTS = 每 N/128 个音频样本内的像素时钟数, 必须在此域计数):
+//   原来片内先串行化成 I2S 再由 I2S_receiver 解回并行 (约 300 LE), 现改为翻转同步后直接取并行样本.
+//   样本在翻转后保持 256 个 audio_mclk (约 20 us), 三级同步 (40 ns) 后采样时早已稳定
+reg  [2:0]  pcm_s;
+reg         audio_valid;
+reg  [23:0] audio_left_data, audio_right_data;
+always @(posedge pix_clk or posedge rst_pix) begin
+    if (rst_pix) begin
+        pcm_s <= 3'd0; audio_valid <= 1'b0; audio_left_data <= 24'd0; audio_right_data <= 24'd0;
+    end else begin
+        pcm_s       <= {pcm_s[1:0], pcm_tgl};
+        audio_valid <= pcm_s[2] ^ pcm_s[1];
+        if (pcm_s[2] ^ pcm_s[1]) begin
+            audio_left_data  <= pcm_l;
+            audio_right_data <= pcm_r;
+        end
+    end
+end
 
 // 波形显示取 HDMI 实际输出的样本 (含音量): 锁存高 16 位并翻转 aud_tgl,
 // 合成器 (video_clk = pix_clk/4, 同源) 检测翻转后取用, 样本保持 1/48k s
@@ -892,6 +930,13 @@ term_top u_term(
     .fsm        (term_fsm),
     .rate       (v_rate_code),
     .sw         ({sw4, sw3, sw2, sw1}),
+    .slp_lvl    (slp_lvl),
+    .sleep_on   (sleep_on),
+    .sleep_src  (sleep_src),
+    .set_st     (v_set_st),
+    .sv_cnt     (v_sv_cnt),
+    .sv_err     (v_sv_err),
+    .wdt_cnt    (v_wdt_cnt),
     .kb_vld     (kb_vld),
     .kb_ascii   (kb_ascii),
     .o_de       (),

@@ -5,6 +5,10 @@
 //  读时序模仿 sd_card_sec_read_write:
 //    空闲时采样 sd_sec_read -> 命令延迟 -> 512 个 valid 字节 (间隔 BYTE_GAP)
 //    -> CRC 间隔 -> sd_sec_read_end 一拍 -> 回到空闲再采样 sd_sec_read
+//  写时序模仿 sd_card_sec_read_write (空闲时写优先): 512 次 sd_sec_write_data_req 单拍脉冲,
+//    脉冲后第 2 拍取 sd_sec_write_data 写入 disk[], 再忙等后 sd_sec_write_end 一拍.
+//    wr_hang = 1 时数据写完后不结束 (模拟卡忙 / 写错误令牌, 原模块会一直等).
+//    nwrite / wr_last 记录写扇区次数与最后一次的扇区号
 //============================================================================
 module sd_card_top #(
     parameter SPI_LOW_SPEED_DIV  = 248,
@@ -53,8 +57,6 @@ parameter integer CRC_GAP  = 40;
 assign SD_nCS  = 1'b1;
 assign SD_DCLK = 1'b0;
 assign SD_MOSI = 1'b1;
-assign sd_sec_write_data_req = 1'b0;
-assign sd_sec_write_end      = 1'b0;
 
 reg [7:0] disk [0:DISK_BYTES-1];
 integer fd, n;
@@ -73,10 +75,17 @@ end
 //   power_lost = 1: 卡掉过电 (拔出 / 换卡), 回到 SD 模式, 控制器复位重新初始化之前不响应读命令
 reg card_present = 1'b1;
 reg power_lost   = 1'b0;
+reg wr_hang      = 1'b0;
+integer nwrite   = 0;
+reg [31:0] wr_last = 32'hFFFF_FFFF;
 
-localparam S_INIT = 0, S_IDLE = 1, S_CMD = 2, S_DATA = 3, S_CRC = 4, S_END = 5;
-reg [2:0]  st;
+localparam S_INIT = 0, S_IDLE = 1, S_CMD = 2, S_DATA = 3, S_CRC = 4, S_END = 5,
+           S_WR = 6, S_WEND = 7, S_WB = 8;
+reg [3:0]  st;
 assign sd_sec_read_end = (st == S_END);   // 与原模块一样是状态译码
+assign sd_sec_write_end = (st == S_WEND);
+reg        wreq;
+assign sd_sec_write_data_req = wreq;
 integer    cnt, bi;
 reg [31:0] base;
 integer    nread = 0;
@@ -88,9 +97,10 @@ always @(posedge clk or posedge rst) begin
         st <= S_INIT; cnt <= 0; bi <= 0; base <= 0;
         sd_init_done <= 1'b0;
         power_lost   <= 1'b0;
-        sd_sec_read_data <= 8'd0; sd_sec_read_data_valid <= 1'b0;
+        sd_sec_read_data <= 8'd0; sd_sec_read_data_valid <= 1'b0; wreq <= 1'b0;
     end else begin
         sd_sec_read_data_valid <= 1'b0;
+        wreq <= 1'b0;
         case (st)
         S_INIT: begin
             cnt <= cnt + 1;
@@ -99,7 +109,14 @@ always @(posedge clk or posedge rst) begin
                 st <= S_IDLE;
             end
         end
-        S_IDLE: if (sd_sec_read) begin
+        S_IDLE: if (sd_sec_write) begin
+            base  <= sd_sec_write_addr * 512;
+            cnt   <= 0;
+            bi    <= 0;
+            nwrite = nwrite + 1;
+            wr_last <= sd_sec_write_addr;
+            st    <= S_WR;
+        end else if (sd_sec_read) begin
             base  <= sd_sec_read_addr * 512;
             cnt   <= 0;
             bi    <= 0;
@@ -128,6 +145,27 @@ always @(posedge clk or posedge rst) begin
             if (cnt >= CRC_GAP) begin cnt <= 0; st <= S_END; end
         end
         S_END: begin
+            st <= S_IDLE;
+        end
+        S_WR: begin
+            cnt <= cnt + 1;
+            if (cnt == 1) wreq <= 1'b1;
+            if (cnt == 3) begin
+                if (base + bi < DISK_BYTES) disk[base + bi] <= sd_sec_write_data;
+                bi <= bi + 1;
+            end
+            if (cnt == BYTE_GAP + 3) begin
+                cnt <= 0;
+                if (bi == 512) st <= S_WB;
+            end
+        end
+        S_WB: begin                                   // 写完后的忙等; wr_hang 时永远不结束
+            if (!wr_hang) begin
+                cnt <= cnt + 1;
+                if (cnt >= CRC_GAP) begin cnt <= 0; st <= S_WEND; end
+            end
+        end
+        S_WEND: begin
             st <= S_IDLE;
         end
         default: st <= S_IDLE;

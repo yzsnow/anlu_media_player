@@ -53,7 +53,8 @@ player_ctrl #(.CLK_HZ(100_000), .PREHEAT_MS(2000)) u_ctrl(
     .base_a(), .base_b(), .b_en(), .p(), .eff_now(), .eff_sel(c_eff_sel),
     .auto_on(c_auto_on), .amode(c_amode), .splash_on(), .bar_on(), .waiting(), .msg_bad(),
     .cur_img(), .menu_on(c_menu_on), .menu_sel(c_menu_sel), .pmode(), .bri_lvl(), .con_lvl(), .temp_lvl(), .gam_lvl(), .vol_lvl(),
-    .wave_on(), .alarm_on(c_alarm), .alm_bcd(c_bcd), .alm_src(c_src), .preheat(c_pre)
+    .wave_on(), .alarm_on(c_alarm), .alm_bcd(c_bcd), .alm_src(c_src), .preheat(c_pre),
+    .set_tgl(1'b0), .set_data(40'd0)
 );
 
 task wait_ms(input integer n);
@@ -134,7 +135,8 @@ video_compositor dut(
     .wav_ok(1'b1), .rate_code(3'd6), .txt_ok(1'b0), .txt_len(10'd0),
     .wclk(clk), .txt_we(1'b0), .txt_waddr(10'd0), .txt_wdata(8'd0),
     .fnt_we(1'b0), .fnt_waddr(11'd0), .fnt_wdata(8'd0), .fnt_ok(1'b0),
-    .frame_end(frame_end), .hs_out(hs), .vs_out(vs), .de_out(de), .rgb_out(rgb)
+    .frame_end(frame_end), .hs_out(hs), .vs_out(vs), .de_out(de), .rgb_out(rgb),
+    .slp_lvl(4'd0), .sleep_on(1'b0)
 );
 
 // 画面导出: 列表记录本帧的 alm_f / fc / 锁存的计时 (帧中途采样, 均为帧开始锁存值)

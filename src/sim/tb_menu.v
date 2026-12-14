@@ -6,6 +6,8 @@
 //  2. video_compositor: 导出菜单画面与不同亮度/对比度的画面 (frames/mNN.hex),
 //     check_menu.py 逐像素核对亮度/对比度公式 (第十四讲), 默认值必须直通
 //  3. audio_i2s_player: 各音量级别下输出 = 样本 * 增益 (增益表 2 dB/级)
+//  4. 新功能 (test_new): 菜单第 6 项 休眠 / 复位; 无操作到点休眠, 按键只唤醒不执行;
+//     掉电记忆 保存请求 (5 s 不变 + 间隔 10 s) / 恢复
 //============================================================================
 module tb_menu;
 
@@ -29,6 +31,11 @@ wire [2:0] c_menu_sel;
 wire [1:0] c_pmode;
 wire [4:0] c_bri, c_con, c_vol, c_tmp, c_gam;
 wire       c_req_toggle;
+wire [3:0] c_slp;
+wire       c_sleep, c_save_tgl;
+wire [39:0] c_save_data;
+reg        set_tgl = 0;
+reg [39:0] set_data = 0;
 player_ctrl #(.CLK_HZ(100_000)) u_ctrl(
     .clk(clk), .rst(rst), .key1_n(key1_n), .key2_n(key2_n), .sw4(sw4), .sw3(sw3), .sw2(1'b0),
     .frame_end(fe), .ld_status(3'd2), .img_count(5'd5),
@@ -39,7 +46,9 @@ player_ctrl #(.CLK_HZ(100_000)) u_ctrl(
     .cur_img(c_cur_img),
     .menu_on(c_menu_on), .menu_sel(c_menu_sel), .pmode(c_pmode), .bri_lvl(c_bri), .con_lvl(c_con),
     .temp_lvl(c_tmp), .gam_lvl(c_gam), .vol_lvl(c_vol), .wave_on(),
-    .sw1(1'b0), .key3_n(1'b1), .smoke_n(1'b1), .fire_in(1'b1), .term_tgl(1'b0), .term_op(4'd0), .term_arg(5'd0), .alarm_on(), .alm_bcd(), .alm_src(), .preheat()
+    .sw1(1'b0), .key3_n(1'b1), .smoke_n(1'b1), .fire_in(1'b1), .term_tgl(1'b0), .term_op(4'd0), .term_arg(5'd0), .alarm_on(), .alm_bcd(), .alm_src(), .preheat(),
+    .set_tgl(set_tgl), .set_data(set_data), .slp_lvl(c_slp), .sleep_on(c_sleep),
+    .sleep_src(), .save_tgl(c_save_tgl), .save_data(c_save_data)
 );
 
 task wait_ms(input integer n);
@@ -53,7 +62,7 @@ task press(input integer k, input integer ms);   // k = 1 / 2
         wait_ms(40);
     end
 endtask
-// 菜单项: 0 模式 1 亮度 2 对比度 3 色温 4 伽马 5 音量 6 复位
+// 菜单项: 0 模式 1 亮度 2 对比度 3 色温 4 伽马 5 音量 6 休眠 7 复位
 task expect_lvl(input [4:0] b, input [4:0] c, input [4:0] t, input [4:0] g, input [4:0] v,
                 input [2:0] sel, input [1:0] pm);
     begin
@@ -119,11 +128,11 @@ task test_ctrl;
         if (c_eff_sel !== eff0 || c_auto_on !== auto0 || c_req_toggle !== req0) begin
             $display("ERROR keys leaked to player in menu"); errors = errors + 1;
         end
-        // 复位项 (上一项 x3: 2 -> 1 -> 0 -> 6, 从模式往回绕)
+        // 复位项 (上一项 x3: 2 -> 1 -> 0 -> 7, 从模式往回绕)
         press(1, 900); press(1, 900); press(1, 900);
-        expect_lvl(8, 0, 5, 11, 15, 6, 2);
+        expect_lvl(8, 0, 5, 11, 15, 7, 2);
         press(2, 50);
-        expect_lvl(8, 8, 8, 8, 16, 6, 0);
+        expect_lvl(8, 8, 8, 8, 16, 7, 0);
         // 调好再关菜单: 参数保持, 按键恢复原功能 (复位 -> 模式 -> 亮度, +2)
         press(1, 50); press(1, 50); press(2, 50); press(2, 50);
         expect_lvl(10, 8, 8, 8, 16, 1, 0);
@@ -136,6 +145,70 @@ task test_ctrl;
         sw3 = 1; wait_ms(30);
         expect_lvl(10, 8, 8, 8, 16, 0, 0);
         sw3 = 0; wait_ms(30);
+    end
+endtask
+
+//---------------------------------------------------------------------------
+// 4. 休眠 / 掉电记忆
+//---------------------------------------------------------------------------
+task chk(input cond, input [8*48-1:0] what);
+    begin
+        if (!cond) begin $display("ERROR %0s", what); errors = errors + 1; end
+        else            $display("  ok: %0s", what);
+    end
+endtask
+wire [39:0] cfg_exp = {3'd0, 1'b0, c_slp, c_auto_on, c_eff_sel, c_pmode, c_vol, c_gam, c_tmp, c_con, c_bri};
+task test_new;
+    reg a0, sv0;
+    reg [3:0] e0;
+    begin
+        $display("---- 休眠 / 掉电记忆 ----");
+        // 菜单第 6 项: 从模式往回 2 项 (0 -> 7 -> 6)
+        sw3 = 1; wait_ms(30);
+        press(1, 900); press(1, 900);
+        chk(c_menu_sel == 3'd6, "menu item 6 = 休眠");
+        press(2, 50); press(2, 50); press(2, 50);
+        chk(c_slp == 4'd3, "slp +3 = level 3 (3 min)");
+        repeat (10) press(2, 50);
+        chk(c_slp == 4'd10, "slp clamps at 10 (60 min)");
+        press(2, 850);
+        chk(c_slp == 4'd9, "slp long press -1");
+        press(1, 50); press(2, 50);                     // 复位
+        chk(c_menu_sel == 3'd7 && c_slp == 4'd0 && c_bri == 5'd8, "reset clears slp");
+        press(1, 900); press(2, 50);                    // 回到第 6 项, 1 分钟
+        chk(c_slp == 4'd1, "slp = 1 min");
+        sw3 = 0; wait_ms(30);
+        // 保存请求: 设置 5 s 不变 + 距上次 >= 10 s 后翻转一次, 数据 = 当前设置
+        wait_ms(11000);
+        chk(c_save_data == cfg_exp, "save_data = current settings");
+        sv0 = c_save_tgl;
+        wait_ms(11000);
+        chk(c_save_tgl == sv0, "no repeated save without change");
+        // 休眠: 刚才已经 22 s 无操作; 1 分钟到点
+        chk(!c_sleep, "not asleep before timeout");
+        wait_ms(40000);
+        chk(c_sleep, "asleep after 60 s idle");
+        a0 = c_auto_on; e0 = c_eff_sel;
+        press(2, 50);
+        chk(!c_sleep && c_auto_on == a0, "KEY2 wakes only (auto unchanged)");
+        press(2, 50);
+        chk(c_auto_on != a0, "next KEY2 works again");
+        press(2, 50);
+        // 恢复: bri 3 con 12 temp 5 gam 9 vol 7 mode 1 eff 4 auto 0 slp 10 lock 0
+        sv0 = c_save_tgl;
+        set_data = {3'd0, 1'b0, 4'd10, 1'b0, 4'd4, 2'd1, 5'd7, 5'd9, 5'd5, 5'd12, 5'd3};
+        set_tgl = ~set_tgl; wait_ms(2);
+        chk(c_bri == 3 && c_con == 12 && c_tmp == 5 && c_gam == 9 && c_vol == 7 && c_pmode == 1 &&
+            c_eff_sel == 4 && !c_auto_on && c_slp == 10, "settings restored");
+        wait_ms(11000);
+        chk(c_save_tgl == sv0, "restored settings not written back");
+        // 越界值限幅
+        set_data = {3'd0, 1'b1, 4'd15, 1'b1, 4'd15, 2'd3, 5'd31, 5'd31, 5'd31, 5'd31, 5'd31};
+        set_tgl = ~set_tgl; wait_ms(2);
+        chk(c_bri == 16 && c_vol == 16 && c_slp == 10 && c_eff_sel == 8, "restore clamps out-of-range");
+        set_data = {3'd0, 1'b0, 4'd0, 1'b1, 4'd8, 2'd0, 5'd16, 5'd8, 5'd8, 5'd8, 5'd8};
+        set_tgl = ~set_tgl; wait_ms(2);
+        chk(c_bri == 8, "restore defaults");
     end
 endtask
 
@@ -180,6 +253,8 @@ reg  [2:0] menu_sel = 0;
 reg  [1:0] pmode = 0;
 reg  [4:0] bri = 8, con = 8, vol = 16, tmp = 8, gam = 8;
 reg  [2:0] ld_status = 3'd2;
+reg  [3:0] v_slp = 0;
+reg        v_sleep = 0;
 wire       frame_end, hs, vs, de;
 wire [23:0] rgb;
 video_compositor dut(
@@ -195,7 +270,8 @@ video_compositor dut(
     .wav_ok(1'b1), .rate_code(3'd6), .txt_ok(1'b0), .txt_len(10'd0),
     .wclk(clk), .txt_we(1'b0), .txt_waddr(10'd0), .txt_wdata(8'd0),
     .fnt_we(1'b0), .fnt_waddr(11'd0), .fnt_wdata(8'd0), .fnt_ok(1'b0),
-    .frame_end(frame_end), .hs_out(hs), .vs_out(vs), .de_out(de), .rgb_out(rgb)
+    .frame_end(frame_end), .hs_out(hs), .vs_out(vs), .de_out(de), .rgb_out(rgb),
+    .slp_lvl(v_slp), .sleep_on(v_sleep)
 );
 
 integer fd, npix, nfr = 0, list;
@@ -268,6 +344,11 @@ task test_video;
         bri = 7;  con = 8;  tmp = 1;  gam = 8;  pmode = 3;
         menu_on = 1; menu_sel = 0;              grab("menu_mode"); // m14 菜单: 模式行 (护眼) 选中
         menu_on = 0; pmode = 0; bri = 8; con = 8; tmp = 8; gam = 8;
+        menu_on = 1; menu_sel = 6; v_slp = 5; bar_on = 1;
+        grab("menu_sleep10");                                   // m15 菜单: 休眠 10 分钟 + 信息栏锁图标
+        menu_sel = 6; v_slp = 0;                grab("menu_sleep_off"); // m16 休眠 关
+        menu_on = 0; v_sleep = 1;               grab("sleep");  // m17 休眠: 整帧黑
+        v_sleep = 0; bar_on = 0;
         $fclose(list);
     end
 endtask
@@ -322,7 +403,7 @@ initial begin
     #200 rst = 0;
     fork
         test_audio;
-        begin test_ctrl; test_video; end
+        begin test_ctrl; test_new; test_video; end
     join
     if (errors == 0) $display("==== tb_menu PASS ====");
     else             $display("==== tb_menu FAIL (%0d errors) ====", errors);

@@ -20,7 +20,8 @@
 //  拨码开关 SW3 (消抖 16ms): 1 = 进入显示参数调节菜单 (屏幕中央 OSD), 此时按键改为:
 //    KEY3 短按 : 下一项            KEY3 长按 : 上一项
 //    KEY2 短按 : 数值 +1           KEY2 长按 : 数值 -1, 继续按住每 150 ms 再 -1
-//    菜单项: 0 模式  1 亮度  2 对比度  3 色温  4 伽马  5 音量  6 复位 (KEY2 短按/长按均恢复默认)
+//    菜单项: 0 模式  1 亮度  2 对比度  3 色温  4 伽马  5 音量  6 休眠  7 复位 (KEY2 短按/长按均恢复默认)
+//    休眠: 关 / 1 / 2 / 3 / 5 / 10 / 15 / 20 / 30 / 45 / 60 分钟无操作后主屏休眠 (档位 slp_lvl 0~10)
 //    模式 (画面预设, KEY2 短按下一个 / 长按上一个), 选中即同时设置 亮度/对比度/色温/伽马, 之后可再微调:
 //        0 正常 8/8/8/8   1 日间 11/10/9/7   2 夜间 5/7/4/10 (暗 + 暖 + 提亮暗部)   3 护眼 7/8/1/8 (低蓝光)
 //    其余各项 0~16 级, 默认 亮度 8 (x1.0) / 对比度 8 (x1.0) / 色温 8 (原色, 小 = 暖, 大 = 冷) /
@@ -29,7 +30,14 @@
 //
 //  第二屏终端命令 (term_top, 4x4 矩阵键盘): term_tgl 翻转一次 = 一条命令, term_op / term_arg 保持;
 //    1 show (跳到第 arg 张, 0 起)  2 next  3 prev  4 mode (预设 0~3)  5 bright  6 vol  7 eff (0~8)  8 auto (0/1)
-//    9 alarm (等同 KEY1, 需 SW1 布防). 报警期间全部忽略; 换图命令在参数菜单打开时也有效 (按键此时归菜单).
+//    9 alarm (等同 KEY1, 需 SW1 布防)  10 sleep (arg 127 = 立即休眠, 否则设置休眠分钟数,
+//    0 = 关, 取最接近的档位). 报警期间全部忽略; 换图命令在参数菜单打开时也有效 (按键此时归菜单).
+//
+//  自动休眠 (sleep_on): 无操作达到设定分钟数后主屏黑屏、暂停轮播、静音; 任一按键 / 拨码开关 / 终端命令 / 报警唤醒,
+//    唤醒用的那一下按键只唤醒不执行. 终端 sleep 命令可立即休眠.
+//  掉电记忆: 开机由加载器从 TF 卡 SETTINGS.BIN 读出设置 (set_tgl 翻转, set_data 保持) 后恢复;
+//    设置 (cfg_now) 改动后 5 s 不再变化、且距上次保存 >= 10 s 时 save_tgl 翻转, save_data 保持到下一次, 由加载器写回.
+//    报警中不保存.
 //
 //  顶部信息栏: 按键 / 拨动 SW4 / 按键换图完成 / 插卡后首图 时弹出, 无操作 5 s 自动隐藏;
 //    自动轮播换图不弹出 (加载提示与进度条也只在按键换图时显示), 坏图提示照常显示
@@ -64,7 +72,7 @@ module player_ctrl #(
     input             fire_in,          // 火焰传感器 DO (极性见 FIRE_HI, 异步)
     input             term_tgl,         // 第二屏终端命令 (term_clk 域 toggle, op/arg 随之保持), 此处同步
     input      [3:0]  term_op,
-    input      [4:0]  term_arg,
+    input      [6:0]  term_arg,
     input             frame_end,
     // 加载器状态 (已同步)
     input      [2:0]  ld_status,
@@ -101,6 +109,14 @@ module player_ctrl #(
     output reg [4:0]  temp_lvl,         // 0~16, 8 = 原色温
     output reg [4:0]  gam_lvl,          // 0~16, 8 = 伽马 1.0
     output reg [4:0]  vol_lvl,          // 0~16, 16 = 原音量
+    output reg [3:0]  slp_lvl,          // 休眠档位 0 关, 1~10
+    output reg        sleep_on,         // 主屏休眠中
+    output reg        sleep_src,        // 最近一次休眠原因: 0 无操作 1 终端命令
+    // 掉电记忆 (加载器 sd 域 <-> 本域)
+    input             set_tgl,          // 翻转 = 从 TF 卡读到有效设置, set_data 保持
+    input      [39:0] set_data,
+    output reg        save_tgl,         // 翻转 = 请求保存, save_data 保持到下一次
+    output reg [39:0] save_data,
     output reg        wave_on,          // SW2 消抖后: 1 = 显示音频波形
     // 应急报警
     output reg        alarm_on,
@@ -110,6 +126,20 @@ module player_ctrl #(
 );
 
 localparam [2:0] ST_READY = 3'd2;
+
+// 设置打包 (与 sd_media_loader / sync_to_sd.py 的 SETTINGS.BIN 字节 9~18 对应)
+//   {3'b0, 保留 (0), slp_lvl[3:0], auto_on, eff_sel[3:0], pmode[1:0], vol, gam, temp, con, bri}
+function [39:0] pack_cfg;
+    input [4:0] b, c, t, g, v;
+    input [1:0] pm;
+    input [3:0] e;
+    input       au;
+    input [3:0] sl;
+    input       lk;
+    begin
+        pack_cfg = {3'd0, lk, sl, au, e, pm, v, g, t, c, b};
+    end
+endfunction
 
 //---------------------------------------------------------------------------
 // 按键
@@ -185,10 +215,10 @@ end
 reg  [2:0] t_s;
 reg        t_ev;
 reg  [3:0] t_op;
-reg  [4:0] t_arg;
+reg  [6:0] t_arg;
 always @(posedge clk or posedge rst) begin
     if (rst) begin
-        t_s <= 3'd0; t_ev <= 1'b0; t_op <= 4'd0; t_arg <= 5'd0;
+        t_s <= 3'd0; t_ev <= 1'b0; t_op <= 4'd0; t_arg <= 7'd0;
     end else begin
         t_s  <= {t_s[1:0], term_tgl};
         t_ev <= (t_s[2] ^ t_s[1]) & ~alarm_on;          // 报警时忽略
@@ -198,7 +228,7 @@ always @(posedge clk or posedge rst) begin
         end
     end
 end
-wire t_show  = t_ev && (t_op == 4'd1) && ({t_arg[4], t_arg[3:0]} < img_count);
+wire t_show  = t_ev && (t_op == 4'd1) && (t_arg < {2'd0, img_count});
 wire t_next  = t_ev && (t_op == 4'd2);
 wire t_prev  = t_ev && (t_op == 4'd3);
 wire t_mode  = t_ev && (t_op == 4'd4);
@@ -207,6 +237,24 @@ wire t_vol   = t_ev && (t_op == 4'd6);
 wire t_eff   = t_ev && (t_op == 4'd7);
 wire t_auto  = t_ev && (t_op == 4'd8);
 wire t_alarm = t_ev && (t_op == 4'd9);
+wire t_slp   = t_ev && (t_op == 4'd10);
+wire t_slpnow = t_slp && (t_arg == 7'd127);
+wire t_slpset = t_slp && (t_arg != 7'd127);
+// sleep n: n 分钟取最接近的档位 (两档中点归上一档)
+reg  [3:0] t_slv;
+always @(*) begin
+    if      (t_arg == 7'd0)  t_slv = 4'd0;
+    else if (t_arg <= 7'd1)  t_slv = 4'd1;
+    else if (t_arg <= 7'd2)  t_slv = 4'd2;
+    else if (t_arg <= 7'd3)  t_slv = 4'd3;
+    else if (t_arg <= 7'd7)  t_slv = 4'd4;      // 4~7 -> 5
+    else if (t_arg <= 7'd12) t_slv = 4'd5;      // 8~12 -> 10
+    else if (t_arg <= 7'd17) t_slv = 4'd6;
+    else if (t_arg <= 7'd25) t_slv = 4'd7;
+    else if (t_arg <= 7'd37) t_slv = 4'd8;
+    else if (t_arg <= 7'd52) t_slv = 4'd9;
+    else                     t_slv = 4'd10;
+end
 
 //---------------------------------------------------------------------------
 // 外接传感器: 2FF 同步, 每 ms 漏桶积分, 到门限置位 (回到 0 才清除); MQ-2 预热期间计数保持 0
@@ -284,6 +332,8 @@ reg [9:0]  h1, h2;          // 按住时间 (ms)
 reg        l1_done, l2_done;
 reg [7:0]  r2;              // KEY2 长按后的连发计时 (ms)
 reg        ev_next, ev_prev, ev_auto, ev_eff, ev_aud, ev_rep;
+wire       k1_dn = k1 & ~k1_d;
+wire       k2_dn = k2 & ~k2_d;
 always @(posedge clk or posedge rst) begin
     if (rst) begin
         k1_d <= 1'b0; k2_d <= 1'b0; sw_d <= 1'b0; h1 <= 10'd0; h2 <= 10'd0;
@@ -316,6 +366,53 @@ always @(posedge clk or posedge rst) begin
         end
         // SW4 拨动: 音源已随 sw 切换, 此处只用于弹出信息栏
         if (sw_d ^ sw) ev_aud <= 1'b1;
+
+        // 休眠中按下的键只唤醒: 视为已处理 (松开时不产生短按, 也不再触发长按)
+        if (sleep_on && k1_dn) l1_done <= 1'b1;
+        if (sleep_on && k2_dn) l2_done <= 1'b1;
+    end
+end
+
+//---------------------------------------------------------------------------
+// 自动休眠: 按键 / 拨码开关 (原始状态) 变化、KEY1、终端命令、报警 都算有操作
+//---------------------------------------------------------------------------
+reg  [5:0]  in_d;
+wire [5:0]  in_now = {k1, k2, sw, msw, wave_on, arm};
+reg  [9:0]  slp_ms;
+reg  [11:0] idle_s;         // 无操作秒数 (封顶 4095)
+reg  [11:0] slp_lim;
+wire        activity = (in_now != in_d) || k3 || t_ev || alarm_on;
+always @(*) begin
+    case (slp_lvl)
+        4'd1: slp_lim = 12'd60;    4'd2: slp_lim = 12'd120;  4'd3: slp_lim = 12'd180;  4'd4: slp_lim = 12'd300;
+        4'd5: slp_lim = 12'd600;   4'd6: slp_lim = 12'd900;  4'd7: slp_lim = 12'd1200; 4'd8: slp_lim = 12'd1800;
+        4'd9: slp_lim = 12'd2700;  4'd10: slp_lim = 12'd3600;
+        default: slp_lim = 12'd0;
+    endcase
+end
+always @(posedge clk or posedge rst) begin
+    if (rst) begin
+        in_d <= 6'd0; slp_ms <= 10'd0; idle_s <= 12'd0;
+        sleep_on <= 1'b0; sleep_src <= 1'b0;
+    end else begin
+        in_d <= in_now;
+        if (activity) begin
+            slp_ms <= 10'd0;
+            idle_s <= 12'd0;
+        end else if (ms_tick) begin
+            if (slp_ms == 10'd999) begin
+                slp_ms <= 10'd0;
+                if (idle_s != 12'd4095) idle_s <= idle_s + 12'd1;
+            end else
+                slp_ms <= slp_ms + 10'd1;
+        end
+        if (t_slpnow) begin
+            sleep_on <= 1'b1; sleep_src <= 1'b1;
+        end else if (activity)
+            sleep_on <= 1'b0;
+        else if (slp_lvl != 4'd0 && idle_s >= slp_lim && !sleep_on) begin
+            sleep_on <= 1'b1; sleep_src <= 1'b0;
+        end
     end
 end
 
@@ -325,7 +422,8 @@ end
 localparam [4:0] LVL_MAX = 5'd16;
 localparam [4:0] BRI_DEF = 5'd8, CON_DEF = 5'd8, VOL_DEF = 5'd16, TMP_DEF = 5'd8, GAM_DEF = 5'd8;
 localparam [2:0] MI_MODE = 3'd0, MI_BRI = 3'd1, MI_CON = 3'd2, MI_TMP = 3'd3, MI_GAM = 3'd4,
-                 MI_VOL = 3'd5, MI_RST = 3'd6;
+                 MI_VOL = 3'd5, MI_SLP = 3'd6, MI_RST = 3'd7;
+localparam [3:0] SLP_MAX = 4'd10;
 
 // 画面模式预设 {亮度, 对比度, 色温, 伽马}
 function [19:0] preset;
@@ -353,10 +451,24 @@ wire m_up = ev_auto;                    // KEY2 短按
 wire m_dn = ev_eff | ev_rep;            // KEY2 长按 / 连发
 wire [1:0]  pm_nx = m_up ? pmode + 2'd1 : pmode - 2'd1;
 wire [19:0] pm_v  = preset(pm_nx);
+// 恢复设置: set_tgl 同步后取 set_data (对方翻转前已稳定并保持), 各项再限幅
+reg  [2:0]  set_s;
+wire        set_ev = set_s[2] ^ set_s[1];
+function [4:0] lim16;
+    input [4:0] v;
+    begin
+        lim16 = (v > LVL_MAX) ? LVL_MAX : v;
+    end
+endfunction
+always @(posedge clk or posedge rst) begin
+    if (rst) set_s <= 3'd0;
+    else     set_s <= {set_s[1:0], set_tgl};
+end
 always @(posedge clk or posedge rst) begin
     if (rst) begin
         menu_on <= 1'b0; menu_sel <= MI_MODE; pmode <= 2'd0;
         bri_lvl <= BRI_DEF; con_lvl <= CON_DEF; vol_lvl <= VOL_DEF; temp_lvl <= TMP_DEF; gam_lvl <= GAM_DEF;
+        slp_lvl <= 4'd0;
     end else begin
         menu_on <= msw & ~alarm_on;                 // 报警时菜单关闭, 不能调节
         if (msw && !menu_on) menu_sel <= MI_MODE;   // 每次打开从 "模式" 开始
@@ -374,10 +486,12 @@ always @(posedge clk or posedge rst) begin
                     MI_TMP: temp_lvl <= lvl_step(temp_lvl, m_up);
                     MI_GAM: gam_lvl  <= lvl_step(gam_lvl, m_up);
                     MI_VOL: vol_lvl  <= lvl_step(vol_lvl, m_up);
+                    MI_SLP: slp_lvl  <= m_up ? ((slp_lvl >= SLP_MAX) ? SLP_MAX : slp_lvl + 4'd1)
+                                             : ((slp_lvl == 4'd0) ? 4'd0 : slp_lvl - 4'd1);
                     default: begin
                         pmode <= 2'd0;
                         bri_lvl <= BRI_DEF; con_lvl <= CON_DEF; vol_lvl <= VOL_DEF;
-                        temp_lvl <= TMP_DEF; gam_lvl <= GAM_DEF;
+                        temp_lvl <= TMP_DEF; gam_lvl <= GAM_DEF; slp_lvl <= 4'd0;
                     end
                 endcase
             end
@@ -387,8 +501,19 @@ always @(posedge clk or posedge rst) begin
             pmode <= t_arg[1:0];
             {bri_lvl, con_lvl, temp_lvl, gam_lvl} <= preset(t_arg[1:0]);
         end
-        if (t_bri) bri_lvl <= (t_arg > LVL_MAX) ? LVL_MAX : t_arg;
-        if (t_vol) vol_lvl <= (t_arg > LVL_MAX) ? LVL_MAX : t_arg;
+        if (t_bri) bri_lvl <= (t_arg > {2'd0, LVL_MAX}) ? LVL_MAX : t_arg[4:0];
+        if (t_vol) vol_lvl <= (t_arg > {2'd0, LVL_MAX}) ? LVL_MAX : t_arg[4:0];
+        if (t_slpset) slp_lvl <= t_slv;
+        // 掉电记忆恢复 (开机读到 SETTINGS.BIN 时)
+        if (set_ev) begin
+            bri_lvl  <= lim16(set_data[4:0]);
+            con_lvl  <= lim16(set_data[9:5]);
+            temp_lvl <= lim16(set_data[14:10]);
+            gam_lvl  <= lim16(set_data[19:15]);
+            vol_lvl  <= lim16(set_data[24:20]);
+            pmode    <= set_data[26:25];
+            slp_lvl  <= (set_data[35:32] > SLP_MAX) ? SLP_MAX : set_data[35:32];
+        end
     end
 end
 
@@ -480,10 +605,14 @@ always @(posedge clk or posedge rst) begin
         if (set_auto) begin auto_on <= ~auto_on; auto_cnt <= 14'd0; end
         if (set_eff)  eff_sel <= (eff_sel >= 4'd8) ? 4'd0 : eff_sel + 4'd1;
         if (t_auto)   begin auto_on <= t_arg[0]; auto_cnt <= 14'd0; end
-        if (t_eff)    eff_sel <= (t_arg >= 5'd8) ? 4'd8 : t_arg[3:0];
+        if (t_eff)    eff_sel <= (t_arg >= 7'd8) ? 4'd8 : t_arg[3:0];
+        if (set_ev) begin
+            eff_sel <= (set_data[30:27] >= 4'd8) ? 4'd8 : set_data[30:27];
+            auto_on <= set_data[31];
+        end
         amode <= alarm_on ? 2'd3 : {1'b0, sw};    // SW4: 0 WAV, 1 测试音; 报警: 3 警笛
         // 信息栏: 只有按键 / SW4 事件才重新计时 5 s
-        if (set_auto | set_eff | ev_aud | nav_req | t_auto | t_eff) bar_cnt <= BAR_FRAMES;
+        if (set_auto | set_eff | ev_aud | nav_req | t_auto | t_eff ) bar_cnt <= BAR_FRAMES;
         else if (frame_end && bar_cnt != 9'd0) bar_cnt <= bar_cnt - 9'd1;
         if (frame_end && bad_cnt != 7'd0) bad_cnt <= bad_cnt - 7'd1;
 
@@ -570,7 +699,7 @@ always @(posedge clk or posedge rst) begin
                 end
             end
             P_SHOW: begin
-                if (frame_end && auto_on && !menu_on && !alarm_on && img_count > 5'd1) auto_cnt <= auto_cnt + 14'd1;
+                if (frame_end && auto_on && !menu_on && !alarm_on && !sleep_on && img_count > 5'd1) auto_cnt <= auto_cnt + 14'd1;
                 if (nav_req || nav_pend || (auto_on && auto_cnt >= auto_lim && img_count > 5'd1)) begin
                     nav_pend <= 1'b0;
                     auto_cnt <= 14'd0;
@@ -594,6 +723,33 @@ always @(posedge clk or posedge rst) begin
             end
             default: ps <= P_SPLASH;
             endcase
+        end
+    end
+end
+
+//---------------------------------------------------------------------------
+// 掉电记忆: 设置改动后 5 s 不再变化、距上次保存 >= 10 s 才请求保存 (减少 TF 卡写入次数);
+//   恢复后的设置记为 "已保存", 不会立即写回; 报警中不保存
+//---------------------------------------------------------------------------
+wire [39:0] cfg_now = pack_cfg(bri_lvl, con_lvl, temp_lvl, gam_lvl, vol_lvl, pmode, eff_sel, auto_on, slp_lvl, 1'b0);
+// 可能改设置的事件 (菜单调节 / 轮播 / 特效 / 终端命令) 都重新开始 5 s 计时
+wire        cfg_ev = (menu_on & (m_up | m_dn)) | set_auto | set_eff | t_ev | set_ev;
+reg  [12:0] sv_still;       // 设置不变的 ms 数 (封顶)
+reg  [13:0] sv_gap;         // 距上次保存的 ms 数 (封顶)
+always @(posedge clk or posedge rst) begin
+    if (rst) begin
+        sv_still <= 13'd0; sv_gap <= 14'd16383;
+        save_tgl <= 1'b0; save_data <= pack_cfg(BRI_DEF, CON_DEF, TMP_DEF, GAM_DEF, VOL_DEF, 2'd0, 4'd8, 1'b1, 4'd0, 1'b0);
+    end else begin
+        if (cfg_ev) sv_still <= 13'd0;
+        else if (ms_tick && sv_still != 13'd8191) sv_still <= sv_still + 13'd1;
+        if (ms_tick && sv_gap != 14'd16383) sv_gap <= sv_gap + 14'd1;
+        if (set_ev) begin
+            save_data <= {set_data[39:37], 1'b0, set_data[35:0]};   // 恢复的设置就是卡上的, 不必写回
+        end else if (cfg_now != save_data && sv_still >= 13'd5000 && sv_gap >= 14'd10000 && !alarm_on) begin
+            save_data <= cfg_now;
+            save_tgl  <= ~save_tgl;
+            sv_gap    <= 14'd0;
         end
     end
 end

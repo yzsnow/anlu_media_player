@@ -87,8 +87,8 @@ def main():
         (2, "contrast 13",       lambda px: check(2, px, 8, 13, img_rows)),
         (3, "sat 16/16",         lambda px: check(3, px, 16, 16, img_rows)),
         (4, "contrast 0 = grey", lambda px: check(4, px, 8, 0, img_rows)),
-        # 菜单画面: 框外 (y < 40, y 328~367) 仍按 5/11 调节
-        (5, "menu outside box",  lambda px: check(5, px, 5, 11, list(range(0, 40)) + list(range(328, 368)))),
+        # 菜单画面: 框外 (y < 40, y 360~367) 仍按 5/11 调节
+        (5, "menu outside box",  lambda px: check(5, px, 5, 11, list(range(0, 40)) + list(range(360, 368)))),
         # 帧中途改亮度: 本帧全部仍为 8, 下一帧为 4
         (7, "mid-frame change",  lambda px: check(7, px, 8, 8, img_rows)),
         (8, "next frame",        lambda px: check(8, px, 4, 8, img_rows)),
@@ -97,7 +97,7 @@ def main():
         (11, "gamma 4",          lambda px: check(11, px, 8, 8, img_rows, gl=4)),
         (12, "gamma 12",         lambda px: check(12, px, 8, 8, img_rows, gl=12)),
         (13, "night 5/7/4/10",   lambda px: check(13, px, 5, 7, img_rows, tl=4, gl=10)),
-        (14, "menu_mode outside", lambda px: check(14, px, 7, 8, list(range(0, 40)) + list(range(328, 368)), tl=1)),
+        (14, "menu_mode outside", lambda px: check(14, px, 7, 8, list(range(0, 40)) + list(range(360, 368)), tl=1)),
     ]
     for n, name, fn in tests:
         b = fn(frames[n])
@@ -108,7 +108,7 @@ def main():
     print("%-20s %s" % ("con0 all 0x808080", "OK" if grey else "FAIL"))
     total += 0 if grey else 1
     # 菜单框内: 背景变暗, 至少有文字像素
-    box = [frames[5][y * W + x] for y in range(40, 328) for x in range(128, 512)]
+    box = [frames[5][y * W + x] for y in range(40, 360) for x in range(128, 512)]
     txt = sum(1 for v in box if v in (0xFFE060, 0xE0E0E0, 0x60E0FF, 0x4090B0, 0x607080, 0xFFD040, 0x80E0FF, 0xFFFFFF))
     print("%-20s %d text pixels" % ("menu box", txt))
     total += 0 if txt > 3000 else 1
@@ -126,6 +126,17 @@ def main():
     print("%-20s %s  orig %d gamma4 %d gamma12 %d" % ("gamma direction", "OK" if ok else "FAIL", o, g4, g12))
     total += 0 if ok else 1
 
+    # 休眠: 整帧黑 (m17)
+    blk = all(v == 0 for v in frames[17])
+    print("%-20s %s" % ("sleep all black", "OK" if blk else "FAIL"))
+    total += 0 if blk else 1
+    # 休眠 10 分钟 / 关: 两帧只在菜单第 6 项的数值区不同; 
+    diff = [(i % W, i // W) for i in range(W * 368) if frames[15][i] != frames[16][i]]   # 368 行以下是滚动字幕 (逐帧移动)
+    ys = sorted(set(y for _, y in diff)); xs = sorted(set(x for x, _ in diff))
+    ok = bool(diff) and ys[0] >= 272 and ys[-1] < 288 and xs[0] >= 128 + 15 * 8 and xs[-1] < 128 + 34 * 8 + 8
+    print("%-20s %s  rows %s~%s cols %s~%s" % ("sleep item value", "OK" if ok else "FAIL",
+                                                ys[0] if ys else '-', ys[-1] if ys else '-', xs[0] if xs else '-', xs[-1] if xs else '-'))
+    total += 0 if ok else 1
     print("check_menu %s" % ("PASS" if total == 0 else "FAIL"))
     return 0 if total == 0 else 1
 

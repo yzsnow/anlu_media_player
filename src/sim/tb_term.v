@@ -43,8 +43,10 @@ term_top #(.SEC_DIV(40_000), .SNAP_DIV(2_000), .BLINK(0)) u(
     .bri(bri), .con(con), .temp(temp), .gam(gam), .vol(vol), .wave_on(wave), .alarm_on(alarm), .alm_src(asrc), .preheat(pre), .vu(vu),
     .msg_bad(bad), .fsm(fsm), .rate(rate), .sw(sw), .kb_vld(kb_vld), .kb_ascii(kb_ascii),
     .o_de(de), .o_hs(hs), .o_vs(vs), .o_rgb(rgb), .tmds0(t0), .tmds1(t1), .tmds2(t2),
-    .cmd_tgl(cmd_tgl), .cmd_op(cmd_op), .cmd_arg(cmd_arg));
-wire cmd_tgl; wire [3:0] cmd_op; wire [4:0] cmd_arg;
+    .cmd_tgl(cmd_tgl), .cmd_op(cmd_op), .cmd_arg(cmd_arg),
+    .slp_lvl(4'd0), .sleep_on(1'b0), .sleep_src(1'b0), .set_st(2'd0), .sv_cnt(8'd0), .sv_err(4'd0), .wdt_cnt(8'd0)
+);
+wire cmd_tgl; wire [3:0] cmd_op; wire [6:0] cmd_arg;
 
 integer errs = 0, logf;
 
@@ -228,15 +230,15 @@ initial begin
     kp(KH);                                              // 未选命令 -> WARN
     kp(KA); kp(K1); kp(K2); kp(KH);                      // show 12
     kp(KA); kp(KA); kp(KH);                              // next
-    kp(KB); kp(KS);                                      // 选 alarm 后退格清除
+    kp(KB); kp(KS);                                      // 选 sleep (B 从末尾往回) 后退格清除
     kp(KA); kp(KA); kp(KA); kp(KA); kp(K7); kp(KH);      // mode 7 -> 参数错误
     kp(KA); kp(KA); kp(KA); kp(KA); kp(KA);              // bright
     kp(K1); kp(K6); kp(K9); kp(KS); kp(K5); kp(KH);      // 1 6 (9 超出 2 位忽略) 退格 5 -> bright 15
     kp(KA); kp(KA); kp(KA); kp(KA); kp(KH);              // mode 无参数 -> 参数错误
     kp(KD); kp(KC);                                      // 快捷 下一张 / 上一张
-    kp(KB); kp(KH);                                      // alarm
+    kp(KB); kp(KB); kp(KH);                              // B x2: sleep alarm -> alarm
     asrc = 1; alarm = 1; gap; kp(KD); alarm = 0; gap;    // 烟雾触发; 报警中 -> WARN
-    sw = 4'b0010; gap; kp(KB); kp(KH); sw = 4'b0011; gap; // 未布防 -> WARN
+    sw = 4'b0010; gap; kp(KB); kp(KB); kp(KH); sw = 4'b0011; gap; // 未布防 -> WARN
     kp2(K3, KA); kp(K4); kp(KH);                         // 3 与 A 同时按: 3 (未选命令, 忽略) 后 A -> show 4
     kp(KA); kp(KA); kp(KA); kp(KA); kp(KA); kp(KA); kp(K8); // 留在命令行: vol 8
     pre = 1;                                             // 状态: MQ-2 未就绪

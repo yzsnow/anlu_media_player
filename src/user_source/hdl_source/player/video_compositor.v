@@ -10,7 +10,8 @@
 //        4 百叶窗    5 马赛克    6 随机溶解  7 黑场过渡
 //   OSD: 顶部信息栏 (轮播图标/序号/文件名/分辨率/特效/音频/标题, 5s 自动隐藏)
 //        底部滚动字幕 (SUB.TXT 或内置字幕), 半透明底
-//        参数调节菜单 (SW3, 屏幕中央, 模式/亮度/对比度/色温/伽马/音量/复位, 半透明底)
+//        参数调节菜单 (SW3, 屏幕中央, 模式/亮度/对比度/色温/伽马/音量/休眠/复位, 半透明底)
+//   自动休眠 (sleep_on, 帧开始锁存): 整帧黑屏 (图片与 OSD 都不显示), 报警画面优先
 //        音频频谱 (SW2, 字幕上方, audio_spectrum_osd: 1024 点 FFT, 24 段频谱柱 + 峰值帽 + 两端细电平条,
 //                  背景透明)
 //   应急报警 (最高优先级, alarm_screen): alarm_on 在帧开始锁存, 下一帧整帧硬切到报警画面 (不用转场),
@@ -53,13 +54,15 @@ module video_compositor(
     input      [1:0]  amode,          // 0 WAV 1 音阶
     // 参数调节菜单
     input             menu_on,
-    input      [2:0]  menu_sel,       // 0 模式 1 亮度 2 对比度 3 色温 4 伽马 5 音量 6 复位
+    input      [2:0]  menu_sel,       // 0 模式 1 亮度 2 对比度 3 色温 4 伽马 5 音量 6 休眠 7 复位
     input      [1:0]  pmode,          // 画面模式 (仅显示名称)
     input      [4:0]  bri_lvl,        // 0~16
     input      [4:0]  con_lvl,        // 0~16
     input      [4:0]  temp_lvl,       // 0~16
     input      [4:0]  gam_lvl,        // 0~16
     input      [4:0]  vol_lvl,        // 0~16 (仅显示)
+    input      [3:0]  slp_lvl,        // 休眠档位 0 关, 1~10 = 1/2/3/5/10/15/20/30/45/60 分钟 (仅显示)
+    input             sleep_on,       // 自动休眠: 黑屏
     // 音频波形 (SW2)
     input             wave_on,
     input             aud_tgl,        // pix_clk 域, 每个 48k 样本翻转
@@ -110,6 +113,7 @@ reg        ben_f;
 reg [7:0]  tick;
 reg [12:0] scroll;
 reg        alm_f;           // 本帧是否显示报警画面
+reg        slp_f;           // 本帧黑屏 (休眠)
 
 wire [12:0] mlen8 = txt_ok ? {txt_len, 3'b000} : {2'b00, S_MARQUEE_LEN, 3'b000};
 
@@ -121,7 +125,7 @@ always @(posedge clk or posedge rst) begin
     if (rst) begin
         xc <= 10'd0; yc <= 9'd0; de_d <= 1'b0; vs_d <= 1'b1;
         ben_f <= 1'b0; tick <= 8'd0; scroll <= 13'd0;
-        alm_f <= 1'b0;
+        alm_f <= 1'b0; slp_f <= 1'b0;
     end else begin
         de_d <= de_in;
         vs_d <= vs_in;
@@ -133,6 +137,7 @@ always @(posedge clk or posedge rst) begin
         if (vs_d & ~vs_in) begin
             ben_f <= b_en;
             alm_f <= alarm_on;
+            slp_f <= sleep_on & ~alarm_on;
         end
         if (frame_end) begin
             tick   <= tick + 8'd1;
@@ -187,11 +192,11 @@ wire [8:0]  ti_ly = yc - 9'd110;
 wire [13:0] mv    = {4'd0, xc} + {1'b0, scroll} - 14'd640;   // 滚动字幕坐标 (有符号)
 wire [6:0]  tb_col = xc[9:3];
 
-// 参数调节菜单: 底框 x 128~511 (48 列), y 40~327
-//   标题 y 48, 分隔线 y 72, 7 个菜单项 y 80 + 32 * i (每项 16 行), 按键说明 y 304
+// 参数调节菜单: 底框 x 128~511 (48 列), y 40~359
+//   标题 y 48, 分隔线 y 72, 8 个菜单项 y 80 + 32 * i (每项 16 行), 按键说明 y 336
 //   菜单项列 (相对框左): 3 光标, 5~12 名称, 15~30 数值条 (16 格), 32~33 级别数字;
-//   模式行在第 15~22 列显示模式名, 复位行在第 15~26 列显示说明
-//   S_MENU_IT: 第 0~55 列为 7 个项名 (每个 8 列), 56~67 复位说明, 72 + 8 * 模式 起为模式名
+//   模式行在第 15~22 列显示模式名, 复位行在第 15~26 列显示说明; 休眠行数字为分钟数, 0 显示 "关", 数值条按 10 档铺满 16 格
+//   S_MENU_IT: 第 0~63 列为 8 个项名 (每个 8 列), 64~75 复位说明, 80 + 8 * 模式 起为模式名
 localparam [9:0] MT_X0 = 10'd320 - {L_MENU_T, 2'b00};
 localparam [9:0] MH_X0 = 10'd320 - {L_MENU_H, 2'b00};
 wire [9:0]  mt_lx = xc - MT_X0;
@@ -209,14 +214,37 @@ always @(*) begin
         3'd2:    m_lvl = con_lvl;
         3'd3:    m_lvl = temp_lvl;
         3'd4:    m_lvl = gam_lvl;
+        3'd6:    m_lvl = slp_bar;               // 休眠: 10 档映射到 16 格
         default: m_lvl = vol_lvl;
     endcase
 end
-wire [4:0]  m_one = (m_lvl >= 5'd10) ? m_lvl - 5'd10 : m_lvl;
+// 休眠档位 -> 分钟 (与 player_ctrl 一致) / 数值条格数 (round(档位 x 1.6), 第 10 档 = 16 格满)
+reg  [5:0]  slp_min;
+reg  [4:0]  slp_bar;
+always @(*) begin
+    case (slp_lvl)
+        4'd1: slp_bar = 5'd2;   4'd2: slp_bar = 5'd3;   4'd3: slp_bar = 5'd5;   4'd4: slp_bar = 5'd6;
+        4'd5: slp_bar = 5'd8;   4'd6: slp_bar = 5'd10;  4'd7: slp_bar = 5'd11;  4'd8: slp_bar = 5'd13;
+        4'd9: slp_bar = 5'd14;  4'd10: slp_bar = 5'd16;
+        default: slp_bar = 5'd0;
+    endcase
+    case (slp_lvl)
+        4'd1: slp_min = 6'd1;   4'd2: slp_min = 6'd2;   4'd3: slp_min = 6'd3;   4'd4: slp_min = 6'd5;
+        4'd5: slp_min = 6'd10;  4'd6: slp_min = 6'd15;  4'd7: slp_min = 6'd20;  4'd8: slp_min = 6'd30;
+        4'd9: slp_min = 6'd45;  4'd10: slp_min = 6'd60;
+        default: slp_min = 6'd0;
+    endcase
+end
+wire        m_slp = (m_it == 3'd6);
+wire [5:0]  m_num = m_slp ? slp_min : {1'b0, m_lvl};             // 数字: 级别 / 分钟
+wire [2:0]  m_ten = (m_num >= 6'd60) ? 3'd6 : (m_num >= 6'd50) ? 3'd5 : (m_num >= 6'd40) ? 3'd4 :
+                    (m_num >= 6'd30) ? 3'd3 : (m_num >= 6'd20) ? 3'd2 : (m_num >= 6'd10) ? 3'd1 : 3'd0;
+wire [5:0]  m_ten10 = {m_ten, 3'b000} + {2'b00, m_ten, 1'b0};
+wire [3:0]  m_one = m_num - m_ten10;
 wire [5:0]  m_bar = m_cx - 6'd15;
 
 // 音频频谱 (开机画面与报警时不显示, 也不做 FFT)
-wire        wave_en = wave_on & ~splash_on & ~alm_f;
+wire        wave_en = wave_on & ~splash_on & ~alm_f & ~slp_f;
 
 // 十进制
 wire [4:0]  idx1   = {1'b0, cur_img} + 5'd1;
@@ -243,7 +271,7 @@ always @(*) begin
                 t_src = SRC_ROM; t_sid = S_MARQUEE; t_col = mv[9:3];
             end
         end
-    end else if (menu_on && yc >= 9'd40 && yc < 9'd328) begin
+    end else if (menu_on && yc >= 9'd40 && yc < 9'd360) begin
         // 参数调节菜单 (盖住开机画面中部的文字)
         t_row = yc[3:0];
         t_px  = xc[2:0];
@@ -251,7 +279,7 @@ always @(*) begin
             t_px = mt_lx[2:0]; t_col = mt_lx[9:3];
             t_sid = S_MENU_T; t_color = 24'hFFD040;
             t_act = (xc >= MT_X0 && mt_lx < {L_MENU_T, 3'b000});
-        end else if (yc >= 9'd80 && yc < 9'd304 && !m_iy[4] && m_inx) begin
+        end else if (yc >= 9'd80 && yc < 9'd336 && !m_iy[4] && m_inx) begin
             t_act = 1'b1;
             t_src = SRC_DIR;
             if (m_cx == 6'd3) begin
@@ -262,14 +290,14 @@ always @(*) begin
             end else if (m_it == 3'd0) begin
                 // 模式项: 模式名
                 if (m_cx >= 6'd15 && m_cx < 6'd23) begin
-                    t_src = SRC_ROM; t_sid = S_MENU_IT; t_col = {2'b10, pmode, 3'b000} + 7'd8 + (m_cx - 6'd15);   // 72 + 8 * 模式
+                    t_src = SRC_ROM; t_sid = S_MENU_IT; t_col = {2'b00, pmode, 3'b000} + 7'd80 + (m_cx - 6'd15);   // 80 + 8 * 模式
                     t_color = m_cur ? 24'h60E0FF : 24'h80C0D0;
                 end else
                     t_act = 1'b0;
-            end else if (m_it == 3'd6) begin
+            end else if (m_it == 3'd7) begin
                 // 复位项: 说明文字
                 if (m_cx >= 6'd15 && m_cx < 6'd27) begin
-                    t_src = SRC_ROM; t_sid = S_MENU_IT; t_col = 7'd56 + (m_cx - 6'd15);
+                    t_src = SRC_ROM; t_sid = S_MENU_IT; t_col = 7'd64 + (m_cx - 6'd15);
                     t_color = m_cur ? 24'hFFE060 : 24'hA0A0A0;
                 end else
                     t_act = 1'b0;
@@ -278,12 +306,13 @@ always @(*) begin
                 if (m_bar < {1'b0, m_lvl}) begin t_code = 9'h007; t_color = m_cur ? 24'h60E0FF : 24'h4090B0; end
                 else                        begin t_code = 9'h008; t_color = 24'h607080; end
             end else if (m_cx == 6'd32) begin
-                t_code = (m_lvl >= 5'd10) ? 9'h031 : 9'h020; t_color = 24'hFFFFFF;
+                t_code = (m_slp && m_num == 6'd0) ? CH_OFF : (m_ten != 3'd0) ? {6'h06, m_ten} : 9'h020;
+                t_color = 24'hFFFFFF;
             end else if (m_cx == 6'd33) begin
-                t_code = 9'h030 + {4'd0, m_one}; t_color = 24'hFFFFFF;
+                t_code = (m_slp && m_num == 6'd0) ? CH_OFF + 9'd1 : 9'h030 + {5'd0, m_one}; t_color = 24'hFFFFFF;
             end else
                 t_act = 1'b0;
-        end else if (yc >= 9'd304 && yc < 9'd320) begin
+        end else if (yc >= 9'd336 && yc < 9'd352) begin
             t_px = mh_lx[2:0]; t_col = mh_lx[9:3];
             t_sid = S_MENU_H; t_color = 24'h80E0FF;
             t_act = (xc >= MH_X0 && mh_lx < {L_MENU_H, 3'b000});
@@ -469,8 +498,8 @@ wire [9:0] lp_w = {1'b0, load_prog, 1'b0} + {3'b000, load_prog[7:1]};   // prog*
 wire o_prog = ~splash_on & waiting & (yc >= 9'd24) & (yc < 9'd27) & (xc < lp_w);
 wire o_bot  = (yc >= 9'd368);
 wire o_botl = (yc == 9'd368);
-wire o_mbox = menu_on & m_inx & (yc >= 9'd40) & (yc < 9'd328);
-wire o_mln  = o_mbox & ((yc == 9'd40) || (yc == 9'd327) || (xc == 10'd128) || (xc == 10'd511) ||
+wire o_mbox = menu_on & m_inx & (yc >= 9'd40) & (yc < 9'd360);
+wire o_mln  = o_mbox & ((yc == 9'd40) || (yc == 9'd359) || (xc == 10'd128) || (xc == 10'd511) ||
                         ((yc == 9'd72) && (xc >= 10'd136) && (xc < 10'd504)));
 // of = {上栏, 上栏线, 进度, 下栏, 下栏线, 菜单底, 菜单线}
 reg [6:0] of1, of2, of3, of4, of5, of6, of7;
@@ -688,6 +717,8 @@ always @(posedge clk or posedge rst) begin
             rgb_out <= 24'd0;
         else if (alm_f)                                     // 应急报警: 整屏报警画面
             rgb_out <= am7;
+        else if (slp_f)                                     // 自动休眠: 黑屏
+            rgb_out <= 24'd0;
         else if (tbit7)
             rgb_out <= tcol7;
         else if (of7[4])                                    // 加载进度

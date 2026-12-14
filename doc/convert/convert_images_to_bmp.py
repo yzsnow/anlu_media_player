@@ -3,6 +3,7 @@ import re
 import sys
 import json
 import math
+import time
 import argparse
 from PIL import Image, ImageOps, ImageFilter
 
@@ -561,7 +562,7 @@ if __name__ == "__main__":
         # 否则回退到默认的批量转换模式
         current_dir = os.path.dirname(os.path.abspath(__file__))
         default_input = os.path.join(current_dir, "input_images")
-        default_output = os.path.join(current_dir, "output_bmp")
+        default_output = os.path.join(current_dir, "输出", "图片", time.strftime("%Y%m%d_%H%M%S"))
 
         print("=== FPGA TF卡 BMP 图片转换工具 ===")
         print(f"输出: {tw}x{th}, 24位无压缩 BMP (用 --size 宽x高 修改, --list-sizes 查看常用分辨率)")

@@ -14,6 +14,7 @@
   --fit    : 任意分辨率镜像 (只有图片), 期望值写入 fit_exp.hex, 供 tb_loader -DFIT
   --folder : 分类文件夹 IMG / MUSIC / SUB + 播放列表 PLAY.CFG, 期望值写入 fold_exp.hex, 供 tb_loader -DFOLDER
              (加 --nocfg: 没有播放列表, 图片按 IMG 文件夹的目录顺序)
+             (加 --settings: 根目录再放 SETTINGS.BIN 掉电记忆, 供 tb_loader -DSETTINGS)
 """
 import os
 import struct
@@ -30,6 +31,23 @@ DATA_LBA = PART + RSVD + NFATS * FATSZ
 STRESS = "--stress" in sys.argv
 FIT = "--fit" in sys.argv
 FOLDER = "--folder" in sys.argv
+SETTINGS = "--settings" in sys.argv
+# 掉电记忆初值: 亮度 3 对比度 12 色温 5 伽马 9 音量 7 画面模式 1 特效 4 轮播 0 休眠 10 保留位 1 (应被忽略)
+SET_VALS = [3, 12, 5, 9, 7, 1, 4, 0, 10, 1]
+
+
+def settings_bin(vals):
+    b = bytearray(512)
+    b[0:8] = b"FPGASET1"
+    b[8] = 1
+    b[9:19] = bytes(vals)
+    b[19] = sum(vals) & 0xFF
+    return bytes(b)
+
+
+def set_pack(v):
+    bri, con, tmp, gam, vol, pm, eff, au, slp, lk = v
+    return (lk << 36) | (slp << 32) | (au << 31) | (eff << 27) | (pm << 25) | (vol << 20) | (gam << 15) | (tmp << 10) | (con << 5) | bri
 if FIT:
     FATSZ = 16
     DATA_LBA = PART + RSVD + NFATS * FATSZ
@@ -412,6 +430,7 @@ def main_folder(use_cfg):
     cl_t = alloc(1); store(txt, cl_t)
     fnt = bytes((i * 13 + 5) & 0xFF for i in range(2048)); cl_f = alloc(1); store(fnt, cl_f)
     cl_cfg = alloc(1); store(cfg, cl_cfg)
+    setb = settings_bin(SET_VALS); cl_set = alloc(1); store(setb, cl_set)
     root.append(next_free[0] + 2)                           # 根目录第 2 簇, 不连续
     next_free[0] += 3
 
@@ -428,6 +447,10 @@ def main_folder(use_cfg):
              dirent("SUB", "", 0x10, d_sub[0], 0)]
     if use_cfg:
         ents.append(dirent("PLAY", "CFG", 0x20, cl_cfg[0], len(cfg)))
+    if SETTINGS:
+        ents.append(dirent("SETTING", "BIN", 0x20, cl_set[0], 512))     # 名字不对: 忽略
+        ents.append(dirent("SETTINGS", "BIN", 0x20, cl_set[0], 100))    # 小于 512 字节: 忽略
+        ents.append(dirent("SETTINGS", "BIN", 0x20, cl_set[0], 512))
     ents.append(bytes(32))
     store(b"".join(ents), root)
 
@@ -464,6 +487,8 @@ def main_folder(use_cfg):
         f.write(f"localparam integer TXT_N = {len(txt)};\n")
         f.write(f"localparam integer VBR_OFF = {PART * 512};\nlocalparam integer DIRC_OFF = 0;\n")
         f.write(f"localparam [31:0] VOL_SER = 32'h{VOL_SER:08X};\n")
+        f.write(f"localparam integer SET_OFF = {(DATA_LBA + (cl_set[0] - 2) * SPC) * 512};\n")
+        f.write(f"localparam [39:0] SET_DATA = 40'h{set_pack(SET_VALS):010X};\n")
         names = "".join(x[3] for x in exp)
         f.write(f'localparam [8*8*{len(exp)}-1:0] FOLD_NAMES = "{names}";\n')
         res = "".join(f"{x[4]}x{x[5]}".ljust(9) if x[0] else " " * 9 for x in exp)

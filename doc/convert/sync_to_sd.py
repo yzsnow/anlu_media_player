@@ -13,13 +13,17 @@ FPGA 端通过 FAT32 目录解析读取文件, 不再按物理扇区搜索 BMP, 
            大图读卡时间长 (约与文件大小成正比), 预先转成 640x400 加载最快
   * *.WAV  第一个 WAV 作为背景音乐 (8/16 bit PCM, 8k~48k)
   * SUB.TXT / SUB.FNT  滚动字幕与字库 (由 make_subtitle.py 生成)
+  * SETTINGS.BIN  板卡设置 (掉电记忆, 根目录, 512 字节): 亮度 / 对比度 / 色温 / 伽马 / 音量 / 画面模式 /
+           转场特效 / 自动轮播 / 休眠. FPGA 开机读取, 设置改动后写回这一个扇区.
+           卡上已有合法的 SETTINGS.BIN 时保留 (清空根目录时也不删), 否则新建为出厂默认值; --reset-settings 强制恢复默认
 
 用法:
-  python sync_to_sd.py E:                      # 源目录默认 ./output_bmp
+  python sync_to_sd.py E:                      # 源目录默认 ./输出/图片 下最近一次的转换结果
   python sync_to_sd.py E: -s 图片目录 -w MUSIC.WAV -t SUB.TXT -f SUB.FNT
   python sync_to_sd.py E: --keep               # 不清空 TF 卡根目录 (IMG / MUSIC / SUB 文件夹仍会先清空)
   python sync_to_sd.py E: -d 5                  # 每张图显示 5 秒 (写入 PLAY.CFG)
   python sync_to_sd.py E: --flat                # 旧版布局: 全部放根目录, 不写播放列表
+  python sync_to_sd.py E: --reset-settings      # 板卡设置恢复出厂默认
 """
 import os
 import sys
@@ -35,6 +39,58 @@ DUR_MAX = 255
 CFG_NAME = "PLAY.CFG"
 FOLDERS = ("IMG", "MUSIC", "SUB")
 BMP_MIN, BMP_MAX = 16, 4096  # FPGA (bmp_fit_scaler) 支持的宽 / 高范围
+
+# 掉电记忆 SETTINGS.BIN (与 sd_media_loader.v 一致): 字节 0~7 "FPGASET1", 8 版本 1,
+#   9~18 = 下列 10 项, 19 = 9~18 之和的低 8 位, 其余 0
+SET_NAME = "SETTINGS.BIN"
+SET_KEYS = ("亮度", "对比度", "色温", "伽马", "音量", "画面模式", "转场特效", "自动轮播", "休眠", "保留")
+SET_DEFAULT = (8, 8, 8, 8, 16, 0, 8, 1, 0, 0)       # 出厂值 (与 player_ctrl 复位值相同)
+SET_MAX = (16, 16, 16, 16, 16, 3, 8, 1, 10, 1)
+PMODE_NAMES = ("正常", "日间", "夜间", "护眼")
+SLP_MIN = (0, 1, 2, 3, 5, 10, 15, 20, 30, 45, 60)
+
+
+def settings_bin(vals=SET_DEFAULT):
+    b = bytearray(512)
+    b[0:8] = b"FPGASET1"
+    b[8] = 1
+    b[9:19] = bytes(vals)
+    b[19] = sum(vals) & 0xFF
+    return bytes(b)
+
+
+def settings_read(path):
+    """读 SETTINGS.BIN, 合法时返回 10 项设置, 否则 None"""
+    try:
+        if os.path.getsize(path) < 512:
+            return None
+        with open(path, "rb") as f:
+            b = f.read(20)
+    except OSError:
+        return None
+    if len(b) < 20 or b[0:8] != b"FPGASET1" or b[8] != 1 or (sum(b[9:19]) & 0xFF) != b[19]:
+        return None
+    return tuple(min(v, m) for v, m in zip(b[9:19], SET_MAX))
+
+
+def settings_text(v):
+    slp = SLP_MIN[v[8]]
+    return (f"亮度 {v[0]} 对比度 {v[1]} 色温 {v[2]} 伽马 {v[3]} 音量 {v[4]} {PMODE_NAMES[v[5]]}模式 "
+            f"特效 {'轮换' if v[6] >= 8 else v[6]} 轮播{'开' if v[7] else '关'} "
+            f"休眠 {str(slp) + ' 分钟' if slp else '关'}")
+
+
+def settings_sync(target, reset=False, log=print):
+    """保留卡上合法的 SETTINGS.BIN, 否则写入出厂默认 (reset=True 时总是写默认)"""
+    p = os.path.join(target, SET_NAME)
+    old = None if reset else settings_read(p)
+    if old is not None:
+        log(f"  板卡设置 {SET_NAME}: 保留 ({settings_text(old)})")
+        return old
+    with open(p, "wb") as f:
+        f.write(settings_bin())
+    log(f"  板卡设置 {SET_NAME}: {'恢复出厂默认' if reset else '新建 (出厂默认)'}")
+    return SET_DEFAULT
 
 
 def bmp_ok(path):
@@ -70,8 +126,8 @@ def collect_bmps(src, log=print):
 def clean_drive(target, log=print):
     log(f"正在清空 {target} 中的旧文件...")
     for item in os.listdir(target):
-        if item.startswith(".") or item.lower() == "system volume information":
-            continue
+        if item.startswith(".") or item.lower() == "system volume information" or item.upper() == SET_NAME:
+            continue                                # SETTINGS.BIN (板卡设置) 由 settings_sync 处理
         p = os.path.join(target, item)
         try:
             if os.path.isfile(p):
@@ -141,10 +197,11 @@ def is_system_root(target):
     return drv.upper() == os.path.splitdrive(os.environ.get("SystemRoot", "C:"))[0].upper() and t == drv + os.sep
 
 
-def sync(target, bmps, wav=None, txt=None, fnt=None, keep=False, log=print, folder=True, durs=None):
+def sync(target, bmps, wav=None, txt=None, fnt=None, keep=False, log=print, folder=True, durs=None,
+         reset_settings=False):
     """把文件写入 TF 卡. bmps 为按播放顺序排好的 BMP 列表, durs 为对应的显示秒数.
     folder=True: IMG/IMGnn.BMP, MUSIC/MUSIC.WAV, SUB/SUB.TXT, SUB/SUB.FNT + 根目录 PLAY.CFG;
-    folder=False: 旧版布局, 全部放根目录 (不写播放列表)"""
+    folder=False: 旧版布局, 全部放根目录 (不写播放列表). 两种布局都在根目录保留 / 新建 SETTINGS.BIN"""
     if len(target) == 2 and target[1] == ":":
         target += os.sep
     if not os.path.isdir(target):
@@ -176,13 +233,14 @@ def sync(target, bmps, wav=None, txt=None, fnt=None, keep=False, log=print, fold
         with open(os.path.join(target, CFG_NAME), "w", encoding="utf-8", newline="") as f:
             f.write(cfg_text([(i + 1, durs[i], os.path.basename(b)) for i, b in enumerate(bmps)]))
         log(f"  播放列表 -> {CFG_NAME} ({len(bmps)} 行: " + ", ".join(f"{i + 1:02d}={d}s" for i, d in enumerate(durs)) + ")")
+    settings_sync(target, reset_settings, log)
     log("同步完成, 安全弹出后插入开发板即可.")
 
 
 def main():
     ap = argparse.ArgumentParser(description="FPGA 多媒体播放器 TF 卡同步工具")
     ap.add_argument("drive", help="TF 卡盘符或挂载目录, 例如 E:")
-    ap.add_argument("-s", "--source", help="BMP 源目录 (默认 ./output_bmp)")
+    ap.add_argument("-s", "--source", help="BMP 源目录 (默认 ./输出/图片 下最近一次的转换结果)")
     ap.add_argument("-n", "--num", type=int, default=MAX_IMG, help=f"最多复制的图片数 (默认 {MAX_IMG})")
     ap.add_argument("-w", "--wav", help="背景音乐 WAV (可先用 convert_wav.py 转换)")
     ap.add_argument("-t", "--txt", help="字幕 SUB.TXT")
@@ -190,6 +248,7 @@ def main():
     ap.add_argument("--keep", action="store_true", help="不清空 TF 卡根目录")
     ap.add_argument("-d", "--dur", type=int, default=DUR_DEFAULT, help=f"每张图显示秒数 (默认 {DUR_DEFAULT})")
     ap.add_argument("--flat", action="store_true", help="旧版布局: 全部放根目录, 不写播放列表")
+    ap.add_argument("--reset-settings", action="store_true", help=f"板卡设置 {SET_NAME} 恢复出厂默认")
     a = ap.parse_args()
 
     target = a.drive
@@ -203,10 +262,17 @@ def main():
             sys.exit(0)
 
     here = os.path.dirname(os.path.abspath(__file__))
-    good = collect_bmps(a.source or os.path.join(here, "output_bmp"))
+    src = a.source
+    if not src:                                     # 最近一次转换的子目录
+        root = os.path.join(here, "输出", "图片")
+        subs = [os.path.join(root, n) for n in os.listdir(root)] if os.path.isdir(root) else []
+        subs = [d for d in subs if os.path.isdir(d) and glob.glob(os.path.join(d, "*.[bB][mM][pP]"))]
+        src = max(subs, key=os.path.getmtime) if subs else root
+        print(f"图片目录: {src}")
+    good = collect_bmps(src)
     good = good[:min(a.num, MAX_IMG)]
     sync(target, good, a.wav, a.txt, a.fnt, a.keep, folder=not a.flat,
-         durs=[max(1, min(a.dur, DUR_MAX))] * len(good))
+         durs=[max(1, min(a.dur, DUR_MAX))] * len(good), reset_settings=a.reset_settings)
 
 
 if __name__ == "__main__":

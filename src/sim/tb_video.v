@@ -93,7 +93,8 @@ video_compositor dut(
     .wav_ok(wav_ok), .rate_code(rate_code), .txt_ok(txt_ok), .txt_len(txt_len),
     .wclk(wclk), .txt_we(txt_we), .txt_waddr(txt_waddr), .txt_wdata(txt_wdata),
     .fnt_we(1'b0), .fnt_waddr(11'd0), .fnt_wdata(8'd0), .fnt_ok(fnt_ok),
-    .frame_end(frame_end), .hs_out(hs), .vs_out(vs), .de_out(de), .rgb_out(rgb)
+    .frame_end(frame_end), .hs_out(hs), .vs_out(vs), .de_out(de), .rgb_out(rgb),
+    .slp_lvl(4'd0), .sleep_on(1'b0)
 );
 
 //---------------------------------------------------------------------------

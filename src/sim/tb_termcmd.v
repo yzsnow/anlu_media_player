@@ -6,6 +6,7 @@
 //         mode / bright / vol / eff / auto 生效, alarm 需布防且触发后锁存, 报警中全部命令忽略,
 //         参数菜单打开时换图命令照常 (KEY1 此时归菜单), 原有按键功能不受影响
 //         播放列表秒数: 应答附带 ack_dur (第 2 张 2 s, 第 3 张 0 = 默认 240 帧, 其余 1 s), 自动轮播按各自时长
+//         sleep (立即休眠, 终端命令唤醒并执行), sleep n 取最接近的档位
 //============================================================================
 module tb_termcmd;
 
@@ -16,7 +17,8 @@ integer errors = 0;
 
 reg  key1_n = 1, key2_n = 1, sw3 = 0, sw1 = 0, key3_n = 1;
 reg  fe = 0;
-reg  t_tgl = 0; reg [3:0] t_op = 0; reg [4:0] t_arg = 0;
+reg  t_tgl = 0; reg [3:0] t_op = 0; reg [6:0] t_arg = 0;
+wire [3:0] slp; wire slp_on, slp_src;
 wire [3:0] cur_img, eff_sel, req_img;
 wire       auto_on, menu_on, alarm_on, req_toggle;
 wire [1:0] pmode;
@@ -35,7 +37,9 @@ player_ctrl #(.CLK_HZ(100_000)) u_ctrl(
     .menu_on(menu_on), .menu_sel(), .pmode(pmode), .bri_lvl(bri), .con_lvl(con),
     .temp_lvl(tmp), .gam_lvl(gam), .vol_lvl(vol), .wave_on(),
     .sw1(sw1), .key3_n(key3_n), .smoke_n(1'b1), .fire_in(1'b1), .term_tgl(t_tgl), .term_op(t_op), .term_arg(t_arg),
-    .alarm_on(alarm_on), .alm_bcd(), .alm_src(), .preheat()
+    .alarm_on(alarm_on), .alm_bcd(), .alm_src(), .preheat(),
+    .set_tgl(1'b0), .set_data(40'd0), .slp_lvl(slp), .sleep_on(slp_on),
+    .sleep_src(slp_src), .save_tgl(), .save_data()
 );
 
 // 帧结束
@@ -75,7 +79,7 @@ endtask
 task wait_clk(input integer n);
     repeat (n) @(posedge clk);
 endtask
-task cmd(input [3:0] op, input [4:0] arg);
+task cmd(input [3:0] op, input [6:0] arg);
     begin
         @(posedge clk); t_op <= op; t_arg <= arg;
         @(posedge clk); t_tgl <= ~t_tgl;
@@ -165,6 +169,22 @@ initial begin
     sw1 = 0; wait_clk(3000);
     if (alarm_on !== 1'b0) begin $display("ERROR SW1 解除"); errors = errors + 1; end
     cmd(4'd3, 5'd0);   expect_img(1, "prev after alarm");
+    cmd(4'd2, 7'd0);   expect_img(2, "next");
+    press(1, 50);      expect_img(3, "KEY1 next");
+    // sleep: 立即休眠; 终端命令唤醒并执行
+    cmd(4'd10, 7'd127);
+    if (slp_on !== 1'b1 || slp_src !== 1'b1) begin $display("ERROR sleep now"); errors = errors + 1; end
+    else $display("ok  sleep (立即休眠)");
+    cmd(4'd3, 7'd0);   expect_img(2, "prev wakes and runs");
+    if (slp_on !== 1'b0) begin $display("ERROR terminal command did not wake"); errors = errors + 1; end
+    // sleep n: 档位
+    cmd(4'd10, 7'd7);   if (slp !== 4'd4)  begin $display("ERROR sleep 7 -> %0d", slp); errors = errors + 1; end
+    cmd(4'd10, 7'd13);  if (slp !== 4'd6)  begin $display("ERROR sleep 13 -> %0d", slp); errors = errors + 1; end
+    cmd(4'd10, 7'd99);  if (slp !== 4'd10) begin $display("ERROR sleep 99 -> %0d", slp); errors = errors + 1; end
+    cmd(4'd10, 7'd1);   if (slp !== 4'd1)  begin $display("ERROR sleep 1 -> %0d", slp); errors = errors + 1; end
+    cmd(4'd10, 7'd0);   if (slp !== 4'd0 || slp_on) begin $display("ERROR sleep 0 -> %0d", slp); errors = errors + 1; end
+    else $display("ok  sleep n -> 档位 5/15/60/1/关");
+    cmd(4'd3, 7'd0);   expect_img(1, "back to 1");
     // 播放列表秒数: 打开自动轮播, 记录每张图显示的帧数
     cmd(4'd8, 5'd1);
     check_dur(4'd2, 120);

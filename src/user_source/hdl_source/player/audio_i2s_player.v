@@ -44,7 +44,12 @@ module audio_i2s_player #(
     output reg        buzz,
     output reg        O_i2s_BCLK,
     output reg        O_i2s_LRCK,
-    output reg        O_i2s_DOUT
+    output reg        O_i2s_DOUT,
+    // 并行样本 (每个 48k 帧开始时更新 word_l / word_r 并翻转 O_pcm_tgl, 保持 256 个 mclk):
+    //   顶层在 HDMI 像素时钟域同步翻转后直接取用, 不再经过片内 I2S 串行化 / I2S_receiver
+    output reg        O_pcm_tgl,
+    output     [23:0] O_pcm_l,
+    output     [23:0] O_pcm_r
 );
 
 localparam [16:0] FS = 17'd48000;
@@ -82,11 +87,13 @@ reg  [63:0] shift;
 reg  [23:0] word_l, word_r;
 reg  [23:0] next_l, next_r;
 wire        frame_tick = O_i2s_BCLK && (bit_cnt == 6'd63) && O_i2s_LRCK;
+assign O_pcm_l = word_l;
+assign O_pcm_r = word_r;
 
 always @(posedge I_mclk or posedge I_rst) begin
     if (I_rst) begin
         O_i2s_BCLK <= 1'b0; O_i2s_LRCK <= 1'b0; O_i2s_DOUT <= 1'b0;
-        bit_cnt <= 6'd0; shift <= 64'd0; word_l <= 24'd0; word_r <= 24'd0;
+        bit_cnt <= 6'd0; shift <= 64'd0; word_l <= 24'd0; word_r <= 24'd0; O_pcm_tgl <= 1'b0;
     end else begin
         O_i2s_BCLK <= ~O_i2s_BCLK;
         if (O_i2s_BCLK) begin
@@ -101,6 +108,7 @@ always @(posedge I_mclk or posedge I_rst) begin
                     O_i2s_LRCK <= 1'b0;
                     word_l     <= next_l;
                     word_r     <= next_r;
+                    O_pcm_tgl  <= ~O_pcm_tgl;
                     shift      <= {next_l, 40'd0};
                 end
             end else

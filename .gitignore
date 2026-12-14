@@ -47,6 +47,7 @@ src/user_source/hdl_source/python/1.wav
 doc/convert/*.png
 doc/convert/*.bmp
 doc/convert/__pycache__/
+doc/convert/输出/
 
 # ===== 与工程无关的本机记录 =====
 acl-recovery/

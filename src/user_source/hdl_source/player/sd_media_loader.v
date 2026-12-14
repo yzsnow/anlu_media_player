@@ -27,6 +27,16 @@
 //       FIFO 余量低于 5/8 时优先连续读取 WAV 扇区, 直到接近满 (滞回),
 //       其余带宽给图片加载
 //
+//  5. 掉电记忆: 根目录 SETTINGS.BIN (写卡工具建立, >= 512 字节) 的第一个扇区保存播放器设置.
+//       字节 0~7 "FPGASET1", 8 版本 1, 9~18 亮度/对比度/色温/伽马/音量/画面模式/特效/轮播/休眠/保留,
+//       19 = 字节 9~18 之和 (低 8 位), 其余为 0.
+//       扫描结束后读一次, 校验通过才恢复 (set_tgl 翻转, set_data 保持) 并允许写回;
+//       播放器 save_tgl 翻转时把 save_data 写回同一扇区 (只写这一个扇区, 文件大小 / 目录项 / FAT 不变).
+//       写超时 500 ms: 复位 TF 卡控制器后继续 (计入 sv_err)
+//  6. 看门狗: 3 s 内没有扇区读写完成、没有写帧数据、也没有播放器请求 (复位 / 初始化 / 文件系统错误等待时暂停计时)
+//       -> 中止当前任务, 复位 TF 卡控制器后继续调度 (扫描结果、图片缓存、播放位置都保留; 扫描中则重新扫描),
+//       计入 wdt_cnt
+//
 //  逐字节流式解析, 不需要扇区缓存
 //============================================================================
 module sd_media_loader #(
@@ -82,7 +92,16 @@ module sd_media_loader #(
     output reg [16:0] wav_rate,
     output reg [9:0]  txt_len,
     output reg        txt_ok,
-    output reg        fnt_ok
+    output reg        fnt_ok,
+    // 掉电记忆 (播放器 video_clk 域 <-> 本域, toggle + 保持的数据)
+    input             save_tgl,
+    input      [39:0] save_data,
+    output reg        set_tgl,
+    output reg [39:0] set_data,
+    output reg [1:0]  set_st,               // 0 未检查 1 已恢复 2 卡上没有 / 无效
+    output reg [7:0]  sv_cnt,               // 设置写入次数 (封顶 255)
+    output reg [3:0]  sv_err,               // 设置写入失败次数 (封顶 15)
+    output reg [7:0]  wdt_cnt               // 看门狗触发次数 (封顶 255)
 );
 
 localparam [2:0] ST_INIT = 3'd0, ST_SCAN = 3'd1, ST_READY = 3'd2,
@@ -103,7 +122,8 @@ localparam [5:0]
     K_CALC1    = 6'd32, K_ADV      = 6'd33, K_FATD     = 6'd34, M_HALT     = 6'd35,
     X_RST      = 6'd36, X_INIT     = 6'd37, M_PROBE    = 6'd38, M_PROBE_D  = 6'd39,
     M_NEXT     = 6'd40, M_CFG      = 6'd41, M_CFG_RD   = 6'd42, M_CFG_D    = 6'd43,
-    M_CFG_W    = 6'd44, M_CFG_W2   = 6'd45;
+    M_CFG_W    = 6'd44, M_CFG_W2   = 6'd45, M_SET0     = 6'd46, M_WDT      = 6'd47,
+    M_SET_D    = 6'd48, M_SAVE     = 6'd49, M_SAVE_W   = 6'd50;
 localparam [1:0] D_ROOT = 2'd0, D_IMG = 2'd1, D_MUS = 2'd2, D_SUB = 2'd3;   // 正在扫描的目录
 
 localparam [31:0] T_INIT_TO = CLK_HZ / 2 * 3;     // 1.5s 初始化超时
@@ -112,6 +132,8 @@ localparam [1:0]  X_RETRY_MAX = 2'd2;             // 单扇区超时后 "复位 
 localparam [31:0] T_FIN_TO  = CLK_HZ / 50;        // 20ms 等待写 SDRAM 完成
 localparam [31:0] T_ACK_TO  = CLK_HZ / 10;
 localparam [31:0] T_PROBE   = CLK_HZ / 2;         // 空闲心跳间隔 0.5 s
+localparam [31:0] T_WR_TO   = CLK_HZ / 2;         // 500 ms 单扇区写超时
+localparam [28:0] T_WD      = CLK_HZ * 3;         // 看门狗 3 s
 localparam [31:0] BMP_MIN   = 32'd54;           // 目录项小于 BMP 头长度的直接忽略
 // WAV FIFO 滞回门限: 低于 WAV_LO 开始补数, 连续读到 WAV_HI 以上才停.
 // 一个扇区最多写入 512 个样本 (8bit 单声道), WAV_HI 离满留 512 + 64.
@@ -123,6 +145,9 @@ localparam [WAV_AW:0] WAV_HI = (1 << WAV_AW) - 576;
 //---------------------------------------------------------------------------
 reg         sd_rst_r;
 reg         sd_sec_read;
+reg         sd_sec_write;
+reg  [7:0]  sv_wd;
+wire        sv_req, sv_end;
 reg  [31:0] sd_sec_addr;
 wire        sd_init_done;
 wire [7:0]  bdat_i;
@@ -149,11 +174,11 @@ sd_card_top #(
     .sd_sec_read_data       (bdat_i),
     .sd_sec_read_data_valid (bval_i),
     .sd_sec_read_end        (bend),
-    .sd_sec_write           (1'b0),
-    .sd_sec_write_addr      (32'd0),
-    .sd_sec_write_data      (8'd0),
-    .sd_sec_write_data_req  (),
-    .sd_sec_write_end       ()
+    .sd_sec_write           (sd_sec_write),
+    .sd_sec_write_addr      (sd_sec_addr),
+    .sd_sec_write_data      (sv_wd),
+    .sd_sec_write_data_req  (sv_req),
+    .sd_sec_write_end       (sv_end)
 );
 
 always @(posedge clk or posedge rst) begin
@@ -248,7 +273,7 @@ reg [31:0] tmr;
 // 检查超时的状态都在同一拍 +1, 所以上一拍的 tmr >= K-1 就等于这一拍的 tmr >= K.
 // 清 0 后的那一拍寄存结果还是旧值, 用 tclr 屏蔽.
 reg        tclr;
-reg        tq_2k, tq_64, tq_init, tq_sec, tq_fin, tq_ack, tq_1s;
+reg        tq_2k, tq_64, tq_init, tq_sec, tq_fin, tq_ack, tq_1s, tq_wr;
 wire       t_2k   = tq_2k   & ~tclr;
 wire       t_64   = tq_64   & ~tclr;
 wire       t_init = tq_init & ~tclr;
@@ -256,6 +281,7 @@ wire       t_sec  = tq_sec  & ~tclr;
 wire       t_fin  = tq_fin  & ~tclr;
 wire       t_ack  = tq_ack  & ~tclr;
 wire       t_1s   = tq_1s   & ~tclr;
+wire       t_wr   = tq_wr   & ~tclr;
 always @(posedge clk) begin
     tq_2k   <= (tmr >= 32'd2000 - 32'd1);
     tq_64   <= (tmr >= 32'd64 - 32'd1);
@@ -264,6 +290,7 @@ always @(posedge clk) begin
     tq_fin  <= (tmr >= T_FIN_TO - 32'd1);
     tq_ack  <= (tmr >= T_ACK_TO - 32'd1);
     tq_1s   <= (tmr >= CLK_HZ - 1);
+    tq_wr   <= (tmr >= T_WR_TO - 32'd1);
 end
 // K_ADV "本簇最后一个扇区" 判定提前一拍寄存 (100 MHz 时序): k_sec 只在进入扇区读之前改变,
 // 到 K_ADV 时至少已读完一个扇区, 寄存值早已稳定
@@ -271,6 +298,7 @@ reg k_last;
 always @(posedge clk) k_last <= ({1'b0, k_sec} + 9'd1 >= {1'b0, b_spc});
 reg [1:0]  x_retry;
 reg        chk_card;       // 控制器重新初始化过: 下次调度先核对卷序列号 (防止快速换卡)
+reg        x_sched;        // X_RST / X_INIT 完成后回到调度 (写超时 / 看门狗), 而不是重发读
 
 // 空闲心跳计时: 任何扇区读完成都清零; 比较寄存一拍, bend 同拍清除
 reg [31:0] idle_cnt;
@@ -314,7 +342,7 @@ reg        cfg_ok;                // 播放列表有效 (至少一行)
 reg        cfg_clr, cfg_end;      // 播放列表解析器: 清空 / 文件结束 (提交最后一行)
 reg [MAX_IMG-1:0] pos_found;      // 播放位置对应的图片已找到
 // 目录项名字逐字节核对 (第 0~7 字节), 名字先缓存, 第 12~19 字节再写入名字 RAM (此时已知位置)
-reg        m_img, m_mus, m_sub, m_play, n_ok;
+reg        m_img, m_mus, m_sub, m_play, m_set, n_ok;
 reg [6:0]  e_nn;                  // IMGnn 中的编号
 reg [7:0]  e_nm [0:7];           // 分布式 RAM (无复位)
 reg [3:0]  e_slot;                // 本项若为图片: 放到的位置
@@ -522,19 +550,22 @@ always @(posedge clk) begin
 end
 // 目录项判定同样提前寄存: 扩展名 / 属性在第 8~11 字节、大小低 3 字节在第 28~30 字节就已确定,
 // 第 31 字节 (大小最高字节) 到来时只剩与 bdat 的简单组合 (加入第二屏终端后 sd_card_clk 余量不足)
-reg        e_is_bmp, e_is_wav, e_is_txt, e_is_fnt, e_is_dir, e_is_cfg;
-reg        e_lo_nz, e_lo_bmp;    // 大小低 24 位 != 0 / >= BMP_MIN
+reg        e_is_bmp, e_is_wav, e_is_txt, e_is_fnt, e_is_dir, e_is_cfg, e_is_set;
+reg        e_lo_nz, e_lo_bmp, e_lo_512;    // 大小低 24 位 != 0 / >= BMP_MIN / >= 512
 always @(posedge clk) begin
     e_is_bmp <= e_valid && (e_ext == "BMP");
     e_is_wav <= e_valid && (e_ext == "WAV");
     e_is_txt <= e_valid && (e_ext == "TXT");
     e_is_fnt <= e_valid && (e_ext == "FNT");
     e_is_cfg <= e_valid && (e_ext == "CFG") && m_play;
+    e_is_set <= e_valid && (e_ext == "BIN") && m_set && (dmode == D_ROOT);
     e_is_dir <= (e_name0 != 8'h00) && (e_name0 != 8'hE5) && (e_name0 != 8'h2E) &&
                 (e_attr != 8'h0F) && ((e_attr & 8'h18) == 8'h10);
     e_lo_nz  <= (e_size != 24'd0);
     e_lo_bmp <= (e_size >= BMP_MIN);
+    e_lo_512 <= (e_size >= 24'd512);
 end
+wire e_sz_512 = (bdat != 8'd0) || e_lo_512;         // e_size_full >= 512
 wire e_sz_nz  = (bdat != 8'd0) || e_lo_nz;          // e_size_full != 0
 wire e_sz_bmp = (bdat != 8'd0) || e_lo_bmp;         // e_size_full >= BMP_MIN
 
@@ -704,6 +735,73 @@ always @(posedge clk or posedge rst) begin
 end
 
 //---------------------------------------------------------------------------
+// 掉电记忆 SETTINGS.BIN
+//---------------------------------------------------------------------------
+reg        set_found, set_ok, set_rd;
+reg [27:0] set_clus;
+reg        k_wr;                    // K_CALC1 算完扇区号后去写 SETTINGS (而不是读)
+reg        sr_mag, sr_chk;          // 读: 魔数 / 版本一致, 校验和一致
+reg [7:0]  sr_sum;
+reg [2:0]  svt_s;                   // save_tgl 同步
+reg        sv_pend;
+reg [7:0]  sv_sum;
+reg [8:0]  sv_bi;                   // 正在送出的字节号
+wire       sv_evt = svt_s[2] ^ svt_s[1];
+// save_data 在 save_tgl 翻转后至少保持 10 s (播放器两次保存的最小间隔), 写扇区只要几 ms, 不另存副本
+always @(posedge clk) begin
+    sv_sum <= {3'd0, save_data[4:0]} + {3'd0, save_data[9:5]} + {3'd0, save_data[14:10]} + {3'd0, save_data[19:15]} +
+              {3'd0, save_data[24:20]} + {6'd0, save_data[26:25]} + {4'd0, save_data[30:27]} + {7'd0, save_data[31]} +
+              {4'd0, save_data[35:32]} + {7'd0, save_data[36]};
+end
+// 扇区第 k 个字节
+function [7:0] sv_byte;
+    input [8:0]  k;
+    input [39:0] d;
+    input [7:0]  sum;
+    begin
+        case (k)
+            9'd0: sv_byte = "F";  9'd1: sv_byte = "P";  9'd2: sv_byte = "G";  9'd3: sv_byte = "A";
+            9'd4: sv_byte = "S";  9'd5: sv_byte = "E";  9'd6: sv_byte = "T";  9'd7: sv_byte = "1";
+            9'd8:  sv_byte = 8'd1;
+            9'd9:  sv_byte = {3'd0, d[4:0]};
+            9'd10: sv_byte = {3'd0, d[9:5]};
+            9'd11: sv_byte = {3'd0, d[14:10]};
+            9'd12: sv_byte = {3'd0, d[19:15]};
+            9'd13: sv_byte = {3'd0, d[24:20]};
+            9'd14: sv_byte = {6'd0, d[26:25]};
+            9'd15: sv_byte = {4'd0, d[30:27]};
+            9'd16: sv_byte = {7'd0, d[31]};
+            9'd17: sv_byte = {4'd0, d[35:32]};
+            9'd18: sv_byte = {7'd0, d[36]};
+            9'd19: sv_byte = sum;
+            default: sv_byte = 8'd0;
+        endcase
+    end
+endfunction
+
+// 看门狗: 扇区读写完成 / 写帧数据 / 播放器请求 都算有进展; 复位、初始化、文件系统错误等待时不计时
+reg [28:0] wd_cnt;
+reg        wd_q, wd_fire, wd_clr;
+always @(posedge clk or posedge rst) begin
+    if (rst) begin
+        wd_cnt <= 29'd0; wd_q <= 1'b0; wd_fire <= 1'b0; wd_clr <= 1'b1;
+    end else begin
+        wd_fire <= 1'b0;
+        // 有进展 / 处于复位初始化等待: 寄存一拍后清零 (晚一拍对 3 s 无影响, 缩短 100 MHz 组合路径)
+        wd_clr  <= bend || sv_end || write_en || req_evt || wd_fire ||
+                   (state == M_RST) || (state == M_INIT) || (state == X_RST) || (state == X_INIT) || (state == M_HALT);
+        if (wd_clr || wd_fire) begin
+            wd_cnt <= 29'd0;
+            wd_q   <= 1'b0;
+        end else begin
+            wd_cnt <= wd_cnt + 29'd1;
+            wd_q   <= (wd_cnt >= T_WD - 29'd1);
+            if (wd_q) wd_fire <= 1'b1;
+        end
+    end
+end
+
+//---------------------------------------------------------------------------
 // 主状态机
 //---------------------------------------------------------------------------
 integer ii;
@@ -711,6 +809,12 @@ always @(posedge clk or posedge rst) begin
     if (rst) begin
         state <= M_RST; tmr <= 32'd0; tclr <= 1'b1; x_retry <= 2'd0;
         sd_rst_r <= 1'b1; sd_sec_read <= 1'b0; sd_sec_addr <= 32'd0;
+        sd_sec_write <= 1'b0; sv_wd <= 8'd0; sv_bi <= 9'd0; x_sched <= 1'b0;
+        set_found <= 1'b0; set_ok <= 1'b0; set_rd <= 1'b0; set_clus <= 28'd0; k_wr <= 1'b0;
+        sr_mag <= 1'b0; sr_chk <= 1'b0; sr_sum <= 8'd0;
+        svt_s <= 3'd0; sv_pend <= 1'b0;
+        set_tgl <= 1'b0; set_data <= 40'd0; set_st <= 2'd0;
+        sv_cnt <= 8'd0; sv_err <= 4'd0; wdt_cnt <= 8'd0;
         status <= ST_INIT;
         write_req <= 1'b0; write_addr <= 21'd0;
         scl_start <= 1'b0; scl_cfg <= 1'b0; scl_pv <= 1'b0; scl_pb <= 8'd0;
@@ -735,7 +839,7 @@ always @(posedge clk or posedge rst) begin
         imgd_found <= 1'b0; musd_found <= 1'b0; subd_found <= 1'b0; cfg_found <= 1'b0;
         cfg_len <= 12'd0;
         pos_found <= {MAX_IMG{1'b0}};
-        m_img <= 1'b0; m_mus <= 1'b0; m_sub <= 1'b0; m_play <= 1'b0; n_ok <= 1'b0; e_nn <= 7'd0;
+        m_img <= 1'b0; m_mus <= 1'b0; m_sub <= 1'b0; m_play <= 1'b0; m_set <= 1'b0; n_ok <= 1'b0; e_nn <= 7'd0;
         e_slot <= 4'd0; e_slot_ok <= 1'b0;
         wav_found <= 1'b0; txt_found <= 1'b0; fnt_found <= 1'b0;
         wav_clus <= 28'd0; txt_clus <= 28'd0; fnt_clus <= 28'd0; txt_size <= 32'd0; fnt_size <= 32'd0;
@@ -765,6 +869,36 @@ always @(posedge clk or posedge rst) begin
         fnt_we   <= 1'b0;
         load_prog <= (prog_raw > 9'd255) ? 8'd255 : prog_raw[7:0];
         wav_ok   <= wav_active & w_fmt_ok & ~wav_bad;
+
+        // 掉电记忆: 保存请求 (save_data 在翻转前已稳定并保持)
+        svt_s <= {svt_s[1:0], save_tgl};
+        if (sv_evt) sv_pend <= 1'b1;
+        // 写扇区: 每个 data_req 之后一拍送出该字节, 保持到下一个 data_req
+        if (sv_req) begin
+            sv_wd <= sv_byte(sv_bi, save_data, sv_sum);
+            sv_bi <= sv_bi + 9'd1;
+        end
+        // 读 SETTINGS.BIN 第一个扇区 (ctx = C_NONE, 只在这里解析)
+        if (bval && set_rd && ctx == C_NONE) begin
+            if (bidx[8:3] == 6'd0)
+                sr_mag <= ((bidx[2:0] == 3'd0) || sr_mag) && (bdat == ch8("FPGASET1", bidx[2:0]));
+            case (bidx)
+                9'd8:  sr_mag <= sr_mag && (bdat == 8'd1);
+                // 直接写进 set_data: 播放器只在 set_tgl 翻转时取用, 校验通过才翻转
+                9'd9:  begin set_data[4:0]   <= bdat[4:0]; sr_sum <= bdat; end
+                9'd10: begin set_data[9:5]   <= bdat[4:0]; sr_sum <= sr_sum + bdat; end
+                9'd11: begin set_data[14:10] <= bdat[4:0]; sr_sum <= sr_sum + bdat; end
+                9'd12: begin set_data[19:15] <= bdat[4:0]; sr_sum <= sr_sum + bdat; end
+                9'd13: begin set_data[24:20] <= bdat[4:0]; sr_sum <= sr_sum + bdat; end
+                9'd14: begin set_data[26:25] <= bdat[1:0]; sr_sum <= sr_sum + bdat; end
+                9'd15: begin set_data[30:27] <= bdat[3:0]; sr_sum <= sr_sum + bdat; end
+                9'd16: begin set_data[31]    <= bdat[0];   sr_sum <= sr_sum + bdat; end
+                9'd17: begin set_data[35:32] <= bdat[3:0]; sr_sum <= sr_sum + bdat; end
+                9'd18: begin set_data[39:36] <= {3'd0, bdat[0]}; sr_sum <= sr_sum + bdat; end
+                9'd19: sr_chk <= (bdat == sr_sum);
+                default: ;
+            endcase
+        end
 
         //=================== 字节消费 (按当前上下文) ===================
         if (bval) begin
@@ -833,6 +967,7 @@ always @(posedge clk or posedge rst) begin
                         m_mus  <= ((bidx[2:0] == 3'd0) || m_mus)  && (bdat == ch8("MUSIC   ", bidx[2:0]));
                         m_sub  <= ((bidx[2:0] == 3'd0) || m_sub)  && (bdat == ch8("SUB     ", bidx[2:0]));
                         m_play <= ((bidx[2:0] == 3'd0) || m_play) && (bdat == ch8("PLAY    ", bidx[2:0]));
+                        m_set  <= ((bidx[2:0] == 3'd0) || m_set)  && (bdat == ch8("SETTINGS", bidx[2:0]));
                         case (bidx[2:0])
                             3'd0: n_ok <= (bdat == "I");
                             3'd1: n_ok <= n_ok && (bdat == "M");
@@ -876,6 +1011,9 @@ always @(posedge clk or posedge rst) begin
                             if (m_img) imgd_found <= 1'b1;
                             if (m_mus) musd_found <= 1'b1;
                             if (m_sub) subd_found <= 1'b1;
+                        end
+                        if (e_is_set && !set_found && e_sz_512) begin
+                            set_found <= 1'b1; set_clus <= e_clus_full;
                         end
                         if (e_cfg_new && e_sz_nz) begin
                             cfg_found <= 1'b1;
@@ -1061,6 +1199,11 @@ always @(posedge clk or posedge rst) begin
             bad_img     <= {MAX_IMG{1'b0}};
             x_retry     <= 2'd0;
             chk_card    <= 1'b0;
+            x_sched     <= 1'b0;
+            k_wr        <= 1'b0;
+            sd_sec_write<= 1'b0;
+            set_rd      <= 1'b0;
+            set_ok      <= 1'b0;
             tmr <= tmr + 32'd1;
             if (t_2k) begin
                 tmr      <= 32'd0; tclr <= 1'b1;
@@ -1138,6 +1281,7 @@ always @(posedge clk or posedge rst) begin
             dmode     <= D_ROOT; sp <= 3'd0;
             imgd_found <= 1'b0; musd_found <= 1'b0; subd_found <= 1'b0; cfg_found <= 1'b0;
             cfg_ok    <= 1'b0; cfg_rd <= 1'b0; cfg_clr <= 1'b1;
+            set_found <= 1'b0; set_ok <= 1'b0;
             state     <= M_DIR;
         end
         //------------------- 根目录扫描 -------------------
@@ -1291,7 +1435,57 @@ always @(posedge clk or posedge rst) begin
             wav_active <= wav_found;
             plan_dirty <= 1'b1;
             if (pend) pend_new <= 1'b1;   // 扫描期间收到的请求重新处理
-            state      <= M_SCHED;
+            if (set_found)
+                state  <= M_SET0;
+            else begin
+                set_st <= 2'd2;
+                state  <= M_SCHED;
+            end
+        end
+        //------------------- 掉电记忆: 读 SETTINGS.BIN 第一个扇区 -------------------
+        M_SET0: begin
+            // 借用簇内扇区读取流程 (K_CALC0 -> K_CALC1 -> X_ISSUE), 首簇第 0 扇区; X_ISSUE 时记下扇区号
+            k_clus <= {4'd0, set_clus}; k_sec <= 8'd0; k_eof <= 1'b0;
+            ctx    <= C_NONE;
+            set_rd <= 1'b1;
+            sr_mag <= 1'b0; sr_chk <= 1'b0;
+            k_ret  <= M_SET_D;
+            state  <= K_CALC0;
+        end
+        M_SET_D: begin
+            set_rd <= 1'b0;
+            ctx    <= C_NONE;
+            if (sr_mag && sr_chk) begin
+                set_ok   <= 1'b1;
+                set_st   <= 2'd1;
+                set_tgl  <= ~set_tgl;
+            end else
+                set_st <= 2'd2;
+            state <= M_SCHED;
+        end
+        //------------------- 掉电记忆: 写回 (只写 set_lba 这一个扇区) -------------------
+        M_SAVE: begin
+            // 扇区号 = SETTINGS.BIN 首簇第 0 扇区, 借用 K_CALC0 / K_CALC1 计算 (k_wr: 算完转去写)
+            sv_pend <= 1'b0;
+            sv_bi   <= 9'd0;
+            k_clus  <= {4'd0, set_clus}; k_sec <= 8'd0;
+            k_wr    <= 1'b1;
+            state   <= K_CALC0;
+        end
+        M_SAVE_W: begin
+            tmr <= tmr + 32'd1;
+            if (sv_end) begin
+                sd_sec_write <= 1'b0;
+                if (sv_cnt != 8'd255) sv_cnt <= sv_cnt + 8'd1;
+                state <= M_SCHED;
+            end else if (t_wr) begin
+                // 写超时 (卡忙 / 写错误令牌): 复位控制器, 初始化后回到调度
+                sd_sec_write <= 1'b0;
+                if (sv_err != 4'd15) sv_err <= sv_err + 4'd1;
+                tmr <= 32'd0; tclr <= 1'b1;
+                x_sched <= 1'b1;
+                state <= X_RST;
+            end
         end
         //------------------- 调度 -------------------
         M_SCHED: begin
@@ -1318,6 +1512,8 @@ always @(posedge clk or posedge rst) begin
                 ctx    <= C_WAV;
                 k_ret  <= M_WAV_D;
                 state  <= K_CALC0;
+            end else if (sv_pend && set_ok && status == ST_READY) begin
+                state <= M_SAVE;
             end else if (img_job) begin
                 // 缩放器行缓存剩余不足一个扇区时先等它输出 (小图大倍数放大)
                 if (scl_room) begin
@@ -1495,7 +1691,13 @@ always @(posedge clk or posedge rst) begin
         K_CALC1: begin
             sd_sec_addr <= data_lba + k_tmp + {24'd0, k_sec};
             x_ret <= K_ADV;
-            state <= X_ISSUE;
+            if (k_wr) begin
+                k_wr         <= 1'b0;
+                sd_sec_write <= 1'b1;
+                tmr <= 32'd0; tclr <= 1'b1;
+                state <= M_SAVE_W;
+            end else
+                state <= X_ISSUE;
         end
         K_ADV: begin
             if (k_last) begin
@@ -1561,13 +1763,35 @@ always @(posedge clk or posedge rst) begin
             if (sd_init_done) begin
                 tmr   <= 32'd0; tclr <= 1'b1;
                 chk_card <= 1'b1;          // 可能已换卡: 本次读完后先核对卷序列号
-                state <= X_ISSUE;          // sd_sec_addr / ctx / x_ret 未变, 重发同一扇区
+                x_sched  <= 1'b0;
+                // sd_sec_addr / ctx / x_ret 未变, 重发同一扇区; 写超时 / 看门狗之后回到调度
+                state <= x_sched ? M_SCHED : X_ISSUE;
             end else if (t_init) begin
                 tmr     <= 32'd0; tclr <= 1'b1;
                 status  <= ST_NOCARD;
                 if (pend) pend_new <= 1'b1;
                 state   <= M_RST;
             end
+        end
+        M_WDT: begin
+            if (wdt_cnt != 8'd255) wdt_cnt <= wdt_cnt + 8'd1;
+            sd_sec_read  <= 1'b0;
+            sd_sec_write <= 1'b0;
+            write_req    <= 1'b0;
+            scl_start    <= 1'b1;               // 停住缩放器输出
+            img_job      <= 1'b0;
+            loading      <= 1'b0;
+            set_rd       <= 1'b0;
+            k_wr         <= 1'b0;
+            ctx          <= C_NONE;
+            tmr          <= 32'd0; tclr <= 1'b1;
+            if (pend) pend_new <= 1'b1;
+            if (status == ST_READY) begin
+                plan_dirty <= 1'b1;
+                x_sched    <= 1'b1;
+                state      <= X_RST;            // 扫描结果 / 缓存 / 播放位置保留
+            end else
+                state      <= M_RST;            // 扫描中卡死: 重新扫描
         end
         M_HALT: begin
             // 文件系统错误: 1 秒后重试
@@ -1583,6 +1807,9 @@ always @(posedge clk or posedge rst) begin
         // 显示帧槽变化后, 原先被占用的帧槽可以回收, 重新规划预取
         if (cur_s1 != cur_s0)
             plan_dirty <= 1'b1;
+
+        //=================== 看门狗: 下一拍进入 M_WDT (中止当前任务, 复位 TF 卡控制器) ===================
+        if (wd_fire) state <= M_WDT;
 
         //=================== 播放器请求 (优先级最高, 放在最后) ===================
         if (req_evt) begin

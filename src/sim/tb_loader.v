@@ -15,6 +15,10 @@
 //  -DFIT (sh run_sim.sh fit): 任意分辨率图片 (mkdisk.py --fit): 逐张请求, 核对等比缩放 + 黑边后
 //        256000 字的哈希与参考模型一致、垂直翻转标志正确、不支持的格式被拒绝;
 //        写 FIFO afull 随机拉高 (约 3/8 的周期) 检查反压, 并监视缩放器行缓存不溢出.
+//  -DSETTINGS (sh run_sim.sh settings): mkdisk.py --folder --settings, 加载器 CLK_HZ = 10 MHz (超时缩短 10 倍):
+//        开机读 SETTINGS.BIN 恢复设置; 写 FIFO 一直将满 -> 缩放器停住 -> 看门狗 3 s 后复位控制器, 恢复后首图哈希正确;
+//        保存请求只写 SETTINGS.BIN 第一个扇区 (内容逐字节核对); 写卡挂死 -> 500 ms 超时计入 sv_err 后继续;
+//        魔数被破坏 -> 不恢复, 也不再写卡
 //============================================================================
 module tb_loader;
 
@@ -36,6 +40,8 @@ localparam integer WAV_PERIOD = 300;
 localparam integer REQ_TO     = 20_000_000;
 `endif
 `ifdef HOTPLUG
+localparam integer LD_HZ = 10_000_000;
+`elsif SETTINGS
 localparam integer LD_HZ = 10_000_000;
 `else
 localparam integer LD_HZ = 100_000_000;
@@ -86,6 +92,13 @@ wire [16:0] wav_rate;
 wire [9:0]  txt_len;
 wire        write_vflip;
 reg         write_afull = 1'b0;
+reg         save_tgl = 1'b0;
+reg  [39:0] save_data = 40'd0;
+wire        set_tgl;
+wire [39:0] set_data;
+wire [1:0]  set_st;
+wire [7:0]  sv_cnt, wdt_cnt;
+wire [3:0]  sv_err;
 `ifdef FIT
 always @(posedge clk) write_afull <= (($random & 7) < 3);
 `endif
@@ -108,6 +121,10 @@ sd_media_loader #(.CLK_HZ(LD_HZ), .WAV_AW(13)) dut (
     .status(status), .img_count(img_count), .load_img(load_img), .load_prog(load_prog),
     .loading(loading), .wav_ok(wav_ok), .wav_rate_code(wav_rate_code), .wav_rate(wav_rate),
     .txt_len(txt_len), .txt_ok(txt_ok), .fnt_ok(fnt_ok)
+`ifndef OLD_FIFO
+    , .save_tgl(save_tgl), .save_data(save_data), .set_tgl(set_tgl), .set_data(set_data), .set_st(set_st),
+    .sv_cnt(sv_cnt), .sv_err(sv_err), .wdt_cnt(wdt_cnt)
+`endif
 );
 
 //---------------------------------------------------------------------------
@@ -426,6 +443,105 @@ initial begin
     $display("sd sector reads: %0d", dut.u_sd_card_top.nread);
     if (errors == 0) $display("==== tb_loader FIT PASS ====");
     else             $display("==== tb_loader FIT FAIL (%0d errors) ====", errors);
+    $finish;
+end
+`elsif SETTINGS
+reg [43:0] fold_exp [0:FOLD_N-1];
+integer kk, nw0, badb;
+reg [7:0] eb;
+reg       st_left;
+reg [39:0] sv1;
+// 期望的扇区第 k 字节
+function [7:0] set_byte(input integer k, input [39:0] d);
+    reg [7:0] sum;
+    begin
+        sum = d[4:0] + d[9:5] + d[14:10] + d[19:15] + d[24:20] + d[26:25] + d[30:27] + d[31] + d[35:32] + d[36];
+        case (k)
+            0: set_byte = "F"; 1: set_byte = "P"; 2: set_byte = "G"; 3: set_byte = "A";
+            4: set_byte = "S"; 5: set_byte = "E"; 6: set_byte = "T"; 7: set_byte = "1";
+            8: set_byte = 1;
+            9: set_byte = d[4:0];   10: set_byte = d[9:5];   11: set_byte = d[14:10]; 12: set_byte = d[19:15];
+            13: set_byte = d[24:20]; 14: set_byte = d[26:25]; 15: set_byte = d[30:27]; 16: set_byte = d[31];
+            17: set_byte = d[35:32]; 18: set_byte = d[36];   19: set_byte = sum;
+            default: set_byte = 0;
+        endcase
+    end
+endfunction
+// 看门狗恢复期间状态必须一直是就绪 (不重新扫描, 播放器不回开机画面)
+always @(posedge clk) if (st_left === 1'b0 && status != 3'd2) st_left <= 1'b1;
+initial begin
+    $readmemh("fold_exp.hex", fold_exp);
+    $display("==== tb_loader SETTINGS start ====");
+    st_left = 1'bx;
+    #100 rst = 0;
+    t0 = 0;
+    while (status != 3'd2 && t0 < 5_000_000) begin @(posedge clk); t0 = t0 + 1; end
+    // 扫描一结束就让写 FIFO 一直将满 (缩放器停住), WAV FIFO 保持满 (不再读 WAV 扇区)
+    write_afull = 1'b1;
+    force wav_level = 14'd8000;
+    st_left = 1'b0;
+    $display("[%0t] scan done: status=%0d img_count=%0d", $time, status, img_count);
+    t0 = 0;
+    while (set_st == 2'd0 && t0 < 2_000_000) begin @(posedge clk); t0 = t0 + 1; end
+    $display("  set_st=%0d set_tgl=%0d set_data=%010h (expect %010h)", set_st, set_tgl, set_data, SET_DATA);
+    if (set_st != 2'd1 || set_tgl !== 1'b1 || set_data !== SET_DATA) fail("settings restore");
+    // 看门狗: 3 s (30M 周期) 没有进展后触发
+    t0 = 0;
+    while (wdt_cnt == 8'd0 && t0 < 40_000_000) begin @(posedge clk); t0 = t0 + 1; end
+    $display("[%0t] watchdog: wdt_cnt=%0d after %0d cycles", $time, wdt_cnt, t0);
+    if (wdt_cnt != 8'd1 || t0 < 29_000_000) fail("watchdog fire");
+    write_afull = 1'b0;
+    request(0, ok, slot, lat);
+    if (!ok || slot_hash[slot] !== fold_exp[0][31:0]) begin
+        $display("  after watchdog: ok=%0d hash %08h expect %08h", ok, slot_hash[slot], fold_exp[0][31:0]); fail("load after watchdog");
+    end else $display("  after watchdog: pos 0 frame hash OK");
+    if (st_left !== 1'b0) fail("status left READY during watchdog recovery");
+    if (wdt_cnt != 8'd1) fail("watchdog fired again");
+    st_left = 1'bx;
+    release wav_level;
+    // 保存: 只写 SETTINGS.BIN 第一个扇区
+    nw0 = dut.u_sd_card_top.nwrite;
+    sv1 = {3'd0, 1'b0, 4'd3, 1'b1, 4'd8, 2'd0, 5'd16, 5'd8, 5'd8, 5'd8, 5'd10};
+    save_data = sv1; save_tgl = ~save_tgl;
+    t0 = 0;
+    while (sv_cnt == 8'd0 && t0 < 3_000_000) begin @(posedge clk); t0 = t0 + 1; end
+    $display("[%0t] save: sv_cnt=%0d writes=%0d last sector=%0d (expect %0d)", $time, sv_cnt,
+             dut.u_sd_card_top.nwrite - nw0, dut.u_sd_card_top.wr_last, SET_OFF / 512);
+    if (sv_cnt != 8'd1 || dut.u_sd_card_top.nwrite != nw0 + 1 || dut.u_sd_card_top.wr_last != SET_OFF / 512)
+        fail("save sector");
+    badb = 0;
+    for (kk = 0; kk < 512; kk = kk + 1) begin
+        eb = set_byte(kk, sv1);
+        if (dut.u_sd_card_top.disk[SET_OFF + kk] !== eb) begin
+            if (badb < 4) $display("  byte %0d: %02h expect %02h", kk, dut.u_sd_card_top.disk[SET_OFF + kk], eb);
+            badb = badb + 1;
+        end
+    end
+    if (badb) fail("saved sector content"); else $display("  saved sector: 512 bytes OK");
+    // 写卡挂死: 500 ms (5M 周期) 超时, 复位控制器后继续
+    dut.u_sd_card_top.wr_hang = 1'b1;
+    save_data = sv1 ^ 40'h1; save_tgl = ~save_tgl;
+    t0 = 0;
+    while (sv_err == 4'd0 && t0 < 8_000_000) begin @(posedge clk); t0 = t0 + 1; end
+    dut.u_sd_card_top.wr_hang = 1'b0;
+    $display("[%0t] write hang: sv_err=%0d after %0d cycles, status=%0d", $time, sv_err, t0, status);
+    if (sv_err != 4'd1 || t0 < 4_900_000) fail("write timeout");
+    request(1, ok, slot, lat);
+    if (!ok || status != 3'd2) fail("load after write timeout"); else $display("  after write timeout: request OK");
+    // 魔数被破坏: 重启后不恢复, 也不写卡
+    if (wav_err) begin $display("  wav sample errors %0d", wav_err); fail("wav samples"); end
+    dut.u_sd_card_top.disk[SET_OFF] = "X";
+    rst = 1; wav_idx = 0; #100 rst = 0;
+    t0 = 0;
+    while (!(status == 3'd2 && set_st != 2'd0) && t0 < 8_000_000) begin @(posedge clk); t0 = t0 + 1; end
+    nw0 = dut.u_sd_card_top.nwrite;
+    save_tgl = ~save_tgl;
+    repeat (2_000_000) @(posedge clk);
+    $display("  bad magic: set_st=%0d set_tgl=%0d writes=%0d", set_st, set_tgl, dut.u_sd_card_top.nwrite - nw0);
+    if (set_st != 2'd2 || dut.u_sd_card_top.nwrite != nw0) fail("bad magic must not restore / write");
+    $display("sd sector reads: %0d, writes: %0d", dut.u_sd_card_top.nread, dut.u_sd_card_top.nwrite);
+    if (errors == 0) $display("==== tb_loader SETTINGS PASS ====");
+    else             $display("==== tb_loader SETTINGS FAIL (%0d errors) ====", errors);
     $finish;
 end
 `elsif FOLDER

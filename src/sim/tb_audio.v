@@ -39,6 +39,7 @@ async_fifo #(.DW(32), .AW(AW), .RAM_STYLE("bram_32k")) u_fifo (
 );
 
 wire bclk, lrck, dout, xrun;
+wire pcm_tgl; wire [23:0] pcm_l, pcm_r;
 wire [3:0] vu;
 `ifdef OLD_PLAYER
 audio_i2s_player u_p (
@@ -50,7 +51,8 @@ audio_i2s_player u_p (
 audio_i2s_player #(.AW(AW)) u_p (
     .I_mclk(mclk), .I_rst(rst), .amode(2'd0), .wav_ok(1'b1), .wav_rate(RATE[16:0]),
     .fifo_rd(rd), .fifo_data(rdata), .fifo_empty(empty), .fifo_level(rd_level), .vol_lvl(5'd16),
-    .vu(vu), .xrun(xrun), .buzz(), .O_i2s_BCLK(bclk), .O_i2s_LRCK(lrck), .O_i2s_DOUT(dout)
+    .vu(vu), .xrun(xrun), .buzz(), .O_i2s_BCLK(bclk), .O_i2s_LRCK(lrck), .O_i2s_DOUT(dout),
+    .O_pcm_tgl(pcm_tgl), .O_pcm_l(pcm_l), .O_pcm_r(pcm_r)
 );
 `endif
 
@@ -112,7 +114,27 @@ initial begin
     fo = $fopen("audio_out.txt", "w");
     #1000 rst = 0;
 end
+// 顶层的并行样本直通 (与 top_tf_hdmi_audio.v 相同的翻转同步), 必须与 I2S_receiver 的样本序列一致
+reg  [2:0]  ps = 0;
+reg  [47:0] pq [0:15];
+integer     pw = 0, pr = -1, pcm_err = 0, pcm_n = 0;
+always @(posedge vclk) begin
+    ps <= {ps[1:0], pcm_tgl};
+    if (ps[2] ^ ps[1]) begin pq[pw % 16] <= {pcm_l, pcm_r}; pw <= pw + 1; end
+end
 always @(posedge vclk) if (av) begin
+`ifndef OLD_PLAYER
+    if (pr < 0 && {al, ar} != 48'd0) begin : find                         // 第一帧: 在最近几个并行样本中找对齐位置
+        integer k;
+        for (k = pw - 1; k >= 0 && k >= pw - 8; k = k - 1)
+            if (pq[k % 16] === {al, ar} && pr < 0) pr = k;
+    end
+    if (pr >= 0 && pq[pr % 16] !== {al, ar}) begin
+        pcm_err = pcm_err + 1;
+        if (pcm_err <= 3) $display("pcm mismatch #%0d: i2s %h %h pcm %h prev %h next %h", nout, al, ar, pq[pr % 16], pq[(pr+15) % 16], pq[(pr+1) % 16]);
+    end
+    if (pr >= 0) begin pr = pr + 1; pcm_n = pcm_n + 1; end
+`endif
     $fwrite(fo, "%0d %0d %0d\n", $signed(al), $signed(ar), empty);
     nout = nout + 1;
     if (SUP != 0) credit = credit + RATE * SUP / 100.0 / 48000.0;
@@ -120,6 +142,7 @@ always @(posedge vclk) if (av) begin
         $fclose(fo);
         $display("tb_audio: %0d frames written, %0d input samples used, xrun events %0d", nout, wi, nxrun);
         $display("tb_audio: %0d samples read from FIFO, %0d data errors", npop, pop_err);
+        $display("tb_audio: parallel pcm path %0d frames compared, %0d mismatches", pcm_n, pcm_err);
         $finish;
     end
 end
