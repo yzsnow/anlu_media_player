@@ -2,6 +2,8 @@
 
 基于 **安路 EG4S20BG256（HX4S20C 开发板）** 与 `APUG092_HDMI1.4b_Transmitter` 例程重构的纯 FPGA 多媒体信息发布终端。系统不使用外挂 MCU，单芯片内集成 FAT32 文件系统解析、任意分辨率 BMP 硬件缩放、SDRAM 6 帧槽预取、双路独立 HDMI 输出、1024 点硬件 FFT 频谱、应急报警抢占、掉电设置记忆与自动息屏。
 
+> 📖 配套文档：**[写卡工具图文使用教程](doc/convert/README.md)** ｜ [仿真验证说明](src/sim/README.md)
+
 ---
 
 ## 核心特性
@@ -122,6 +124,8 @@ td_commands_prompt.exe cli_build.tcl
 
 ### 第 4 步：制作 TF 卡素材并一键写卡
 
+> 📖 完整分步图文教程（含 4 个界面实拍截图、参数建议与命令行速查）见：**[素材转换与一键写卡图文教程](doc/convert/README.md)**
+
 #### 推荐：图形化工具
 
 双击运行 [`doc/convert/media_tool_gui.bat`](doc/convert/media_tool_gui.bat)（或 `python doc/convert/media_tool_gui.py`），按界面顺序操作 4 个页面：
@@ -129,8 +133,6 @@ td_commands_prompt.exe cli_build.tcl
 2. **音乐**：导入音频，默认转为 **48 kHz / 16-bit / 单声道** WAV（带宽仅 96 KB/s，且与 HDMI 48 kHz 输出一一对应、无需硬件插值）。
 3. **字幕**：输入中英文滚动字幕（≤ 512 字节，≤ 64 个不重复汉字），实时预览并生成 `SUB.TXT` + `SUB.FNT`。
 4. **写入 TF 卡**：自动识别可移动磁盘并校验 FAT32，一键写入并生成 `PLAY.CFG` 与 `SETTINGS.BIN`（支持保留卡上已有设置或恢复出厂默认）。
-
-> 命令行脚本（`convert_images_to_bmp.py` / `convert_wav.py` / `make_subtitle.py` / `sync_to_sd.py`）详细参数见 [`doc/convert/README.md`](doc/convert/README.md)。
 
 #### TF 卡目录规范（FAT32）
 
